@@ -1,0 +1,524 @@
+const fs = require('fs');
+const path = require('path');
+const { execSync } = require('child_process');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const BACKUPS_DIR = path.join(ROOT_DIR, 'backups');
+const PM2_HOME = path.join(ROOT_DIR, '.pm2');
+
+function ensureDir(dir) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
+function getExecEnv(extra = {}) {
+  return {
+    ...process.env,
+    PM2_HOME,
+    ...extra
+  };
+}
+
+function formatDate(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const yyyy = date.getFullYear();
+  const mm = pad(date.getMonth() + 1);
+  const dd = pad(date.getDate());
+  const hh = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  const ss = pad(date.getSeconds());
+  return `${yyyy}-${mm}-${dd}_${hh}-${min}-${ss}`;
+}
+
+function runCmd(cmd, options = {}) {
+  const { silent = false, env = {}, ...rest } = options;
+  if (!silent) {
+    console.log(`\n> ${cmd}`);
+  }
+  try {
+    execSync(cmd, {
+      stdio: silent ? 'pipe' : 'inherit',
+      cwd: ROOT_DIR,
+      env: getExecEnv(env),
+      ...rest
+    });
+    return true;
+  } catch (err) {
+    if (!silent) {
+      console.error(`\n[ERROR] Error executing command: ${cmd}`);
+      if (err.message) console.error(err.message);
+    }
+    return false;
+  }
+}
+
+function getLocalPm2Path() {
+  return path.join(
+    ROOT_DIR,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'pm2.cmd' : 'pm2'
+  );
+}
+
+function getPm2Bin() {
+  const localPm2 = getLocalPm2Path();
+  if (fs.existsSync(localPm2)) {
+    return `"${localPm2}"`;
+  }
+  if (runCmd('pm2 --version', { silent: true })) {
+    return 'pm2';
+  }
+  return 'npx --yes pm2';
+}
+
+function ensureLocalPm2() {
+  const localPm2 = getLocalPm2Path();
+  if (fs.existsSync(localPm2) || runCmd('pm2 --version', { silent: true })) {
+    return true;
+  }
+  console.log('\n[INFO] Installing PM2 locally for offline & instant Windows boot...');
+  return runCmd('npm install pm2 --no-save');
+}
+
+function verifyEntryFiles() {
+  const mainPath = path.join(ROOT_DIR, 'src', 'main.tsx');
+  const appPath = path.join(ROOT_DIR, 'src', 'App.tsx');
+
+  if (!fs.existsSync(appPath) && fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+    console.log('[WARNING] src/App.tsx missing — attempting recovery from git HEAD...');
+    runCmd('git checkout HEAD -- src/App.tsx src/main.tsx', { silent: true });
+  }
+
+  if (!fs.existsSync(mainPath)) {
+    console.error(`[ERROR] Missing entry file: ${mainPath}`);
+    return false;
+  }
+  if (!fs.existsSync(appPath)) {
+    console.error(`[ERROR] Missing component file: ${appPath}`);
+    console.error('        Please make sure src/App.tsx exists before building.');
+    return false;
+  }
+  return true;
+}
+
+function verifyBuildArtifacts() {
+  const distHtml = path.join(ROOT_DIR, 'dist', 'index.html');
+  const distServer = path.join(ROOT_DIR, 'dist', 'server.cjs');
+
+  if (!fs.existsSync(distHtml) || !fs.existsSync(distServer)) {
+    console.error('[ERROR] Build artifacts missing after build (dist/index.html or dist/server.cjs).');
+    return false;
+  }
+  return true;
+}
+
+function startOrReloadPm2() {
+  const pm2 = getPm2Bin();
+  const ecoFile = path.join(ROOT_DIR, 'ecosystem.config.cjs');
+  const ecoExists = fs.existsSync(ecoFile);
+
+  runCmd(`${pm2} delete sayan-api`, { silent: true });
+
+  const startCmd = ecoExists
+    ? `${pm2} start "${ecoFile}" --update-env`
+    : `${pm2} start dist/server.cjs --name sayan-api --update-env -- --port 5000`;
+
+  const started = runCmd(startCmd, {
+    env: {
+      PORT: '5000',
+      NODE_ENV: 'production',
+      PM2_HOME
+    }
+  });
+
+  if (started) {
+    runCmd(`${pm2} save --force`, { silent: true }) || runCmd(`${pm2} save`, { silent: true });
+  }
+  return started;
+}
+
+function doBackup(reason = 'manual') {
+  console.log(`\n[INFO] Creating automatic backup before action (${reason})...`);
+  ensureDir(BACKUPS_DIR);
+  const timestamp = formatDate();
+  const backupFolder = path.join(BACKUPS_DIR, `backup_${timestamp}`);
+  ensureDir(backupFolder);
+
+  const filesToBackup = [
+    'gateway_storage.json',
+    '.env',
+    'package.json',
+    'ecosystem.config.cjs',
+    'sayan_collection.json',
+    'sayan_endpoints.json'
+  ];
+
+  let backedUpCount = 0;
+  for (const file of filesToBackup) {
+    const src = path.join(ROOT_DIR, file);
+    if (fs.existsSync(src)) {
+      const dest = path.join(backupFolder, file);
+      fs.copyFileSync(src, dest);
+      backedUpCount++;
+    }
+  }
+
+  const manifest = {
+    timestamp,
+    reason,
+    backedUpFiles: filesToBackup.filter(f => fs.existsSync(path.join(ROOT_DIR, f))),
+    createdAt: new Date().toISOString()
+  };
+
+  fs.writeFileSync(
+    path.join(backupFolder, 'manifest.json'),
+    JSON.stringify(manifest, null, 2),
+    'utf8'
+  );
+
+  console.log(`[OK] Backup created successfully at: ${backupFolder}`);
+  console.log(`     (${backedUpCount} configuration files secured)\n`);
+  return backupFolder;
+}
+
+function doRestore() {
+  console.log('\n[INFO] Searching for available backups...');
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    console.log('[ERROR] No backups directory found.');
+    return false;
+  }
+
+  const entries = fs.readdirSync(BACKUPS_DIR).filter(e => {
+    const fullPath = path.join(BACKUPS_DIR, e);
+    return fs.statSync(fullPath).isDirectory() && e.startsWith('backup_');
+  }).sort().reverse();
+
+  if (entries.length === 0) {
+    console.log('[ERROR] No backup folders found.');
+    return false;
+  }
+
+  console.log('\nAvailable Backups:');
+  entries.forEach((e, idx) => {
+    console.log(`  [${idx + 1}] ${e}`);
+  });
+
+  const latest = entries[0];
+  console.log(`\nRestoring latest backup: ${latest}...`);
+  const targetBackupFolder = path.join(BACKUPS_DIR, latest);
+
+  const filesToRestore = fs.readdirSync(targetBackupFolder).filter(f => f !== 'manifest.json');
+  for (const file of filesToRestore) {
+    const src = path.join(targetBackupFolder, file);
+    const dest = path.join(ROOT_DIR, file);
+    fs.copyFileSync(src, dest);
+    console.log(`  [RESTORED] ${file}`);
+  }
+
+  console.log('\n[OK] Restore completed successfully!\n');
+  return true;
+}
+
+function doInstall() {
+  console.log('\n[INFO] Starting full installation & setup...');
+  ensureDir(PM2_HOME);
+
+  console.log('Step 1: Installing dependencies...');
+  if (!runCmd('npm install')) {
+    console.error('\n[FATAL] npm install failed. Installation aborted.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  ensureLocalPm2();
+
+  console.log('\nStep 2: Verifying source files & building production bundle...');
+  if (!verifyEntryFiles() || !runCmd('npm run build') || !verifyBuildArtifacts()) {
+    console.error('\n[FATAL] Build failed. Fix the error above and retry installation.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  console.log('\nStep 3: Registering and starting PM2 service on Port 5000 (production mode)...');
+  if (startOrReloadPm2()) {
+    console.log('\nStep 4: Configuring Windows Auto-Start on reboot...');
+    doAutoStart();
+    console.log('\n[OK] Installation & Auto-Start complete! Service is running on http://localhost:5000');
+    return true;
+  } else {
+    console.error('\n[ERROR] PM2 failed to start sayan-api.');
+    process.exitCode = 1;
+    return false;
+  }
+}
+
+function doUpdate(repoUrl, noRestart = false) {
+  console.log('\n[INFO] Updating Sayan Gateway...');
+  ensureDir(PM2_HOME);
+
+  // MANDATORY AUTOMATIC BACKUP BEFORE UPDATE
+  const backupFolder = doBackup('auto_update_github');
+  const storageBackup = path.join(backupFolder, 'gateway_storage.json');
+  const storageTarget = path.join(ROOT_DIR, 'gateway_storage.json');
+
+  if (fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+    if (repoUrl && repoUrl.trim().length > 0) {
+      console.log(`Checking remote repository: ${repoUrl.trim()}`);
+      runCmd(`git remote set-url origin "${repoUrl.trim()}" || git remote add origin "${repoUrl.trim()}"`);
+    }
+
+    // Prevent tracked runtime config file from blocking git pull
+    runCmd('git checkout -- gateway_storage.json', { silent: true });
+
+    console.log('Pulling latest code from GitHub...');
+    const pulled = runCmd('git pull origin main || git pull origin master || git pull');
+    if (!pulled) {
+      console.log('[WARNING] Git pull had warnings/conflicts. Restoring config backup before continuing...');
+    }
+
+    // Always preserve user's saved DB config & API keys across updates
+    if (fs.existsSync(storageBackup)) {
+      fs.copyFileSync(storageBackup, storageTarget);
+      console.log('[OK] Preserved existing gateway_storage.json settings.');
+    }
+  } else {
+    console.log('[INFO] Not a git repository; skipping git pull and rebuilding local files...');
+  }
+
+  console.log('Verifying source files & dependencies...');
+  if (!verifyEntryFiles()) {
+    console.error('\n[FATAL] Source integrity check failed. Aborting update.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  if (!runCmd('npm install')) {
+    console.error('\n[FATAL] npm install failed. Aborting update.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  ensureLocalPm2();
+
+  console.log('Building production bundle...');
+  if (!runCmd('npm run build') || !verifyBuildArtifacts()) {
+    console.error('\n[FATAL] Build failed! Existing running service was NOT replaced with a broken build.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  if (!noRestart) {
+    console.log('Restarting PM2 process in production mode...');
+    if (!startOrReloadPm2()) {
+      console.error('\n[ERROR] Failed to restart PM2 service.');
+      process.exitCode = 1;
+      return false;
+    }
+    doAutoStart();
+  }
+
+  console.log('\n[OK] Update completed successfully!');
+  return true;
+}
+
+function doUninstall() {
+  console.log('\n[INFO] Uninstalling Sayan Gateway...');
+
+  // MANDATORY AUTOMATIC BACKUP BEFORE UNINSTALL
+  doBackup('auto_uninstall_safety');
+
+  const pm2 = getPm2Bin();
+  console.log('Stopping and deleting PM2 service...');
+  runCmd(`${pm2} stop sayan-api`, { silent: true });
+  runCmd(`${pm2} delete sayan-api`, { silent: true });
+  runCmd(`${pm2} save --force`, { silent: true });
+
+  if (process.platform === 'win32') {
+    runCmd('schtasks /Delete /TN "SayanGatewayAutoStart" /F', { silent: true });
+    runCmd('schtasks /Delete /TN "SayanGatewayAutoStartLogon" /F', { silent: true });
+    const startupBat = path.join(
+      process.env.APPDATA || 'C:\\',
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+      'Startup',
+      'sayan-gateway-autostart.bat'
+    );
+    if (fs.existsSync(startupBat)) {
+      try {
+        fs.unlinkSync(startupBat);
+      } catch (e) {}
+    }
+  }
+
+  console.log('\n[OK] PM2 service and Windows auto-start tasks removed.');
+  console.log('Your configurations have been safely backed up in the "backups/" directory.');
+}
+
+function doRestartPingFix() {
+  console.log('\n[INFO] Restarting Service & Optimizing Database Latency...');
+
+  if (process.platform === 'win32') {
+    console.log('Flushing Windows DNS Cache...');
+    runCmd('ipconfig /flushdns');
+  }
+
+  console.log('Restarting PM2 sayan-api service...');
+  if (!startOrReloadPm2()) {
+    process.exitCode = 1;
+    return false;
+  }
+
+  console.log('\n[OK] Service restarted and memory refreshed!');
+  return true;
+}
+
+function doAutoStart() {
+  console.log('\n[INFO] Setting up instant Windows Auto-Start after reboot...');
+  ensureDir(PM2_HOME);
+
+  if (process.platform === 'win32') {
+    const scriptsDir = path.join(ROOT_DIR, 'scripts');
+    ensureDir(scriptsDir);
+
+    const autoStartBat = path.join(scriptsDir, 'sayan-autostart.bat');
+    const hiddenVbs = path.join(scriptsDir, 'sayan-autostart-hidden.vbs');
+
+    // Fast boot script: no npm install, no build, checks port 5000, starts production server directly
+    const fastBatContent = `@echo off
+setlocal
+cd /d "${ROOT_DIR}"
+set "PM2_HOME=${PM2_HOME}"
+set "PORT=5000"
+set "NODE_ENV=production"
+
+if not exist "dist\\server.cjs" (
+  echo [Sayan Gateway] dist\\server.cjs missing. Please run install once.
+  exit /b 1
+)
+
+rem Skip duplicate launch if Port 5000 is already listening
+netstat -ano | findstr ":5000 " | findstr "LISTENING" >nul 2>&1
+if %errorlevel% equ 0 (
+  exit /b 0
+)
+
+set "PM2_CMD="
+if exist "node_modules\\.bin\\pm2.cmd" (
+  set "PM2_CMD=${ROOT_DIR}\\node_modules\\.bin\\pm2.cmd"
+) else (
+  where pm2 >nul 2>&1
+  if %errorlevel% equ 0 set "PM2_CMD=pm2"
+)
+
+if defined PM2_CMD (
+  call "%PM2_CMD%" resurrect >nul 2>&1
+  call "%PM2_CMD%" describe sayan-api >nul 2>&1
+  if %errorlevel% neq 0 (
+    call "%PM2_CMD%" start "${ROOT_DIR}\\ecosystem.config.cjs" --update-env
+    call "%PM2_CMD%" save --force >nul 2>&1
+  )
+) else (
+  start /b "" node "dist\\server.cjs" --port 5000
+)
+endlocal
+`;
+
+    const vbsContent = `Set WshShell = CreateObject("WScript.Shell")
+WshShell.Run """${autoStartBat}""", 0, False
+`;
+
+    try {
+      fs.writeFileSync(autoStartBat, fastBatContent.replace(/\r?\n/g, '\r\n'), 'utf8');
+      fs.writeFileSync(hiddenVbs, vbsContent.replace(/\r?\n/g, '\r\n'), 'utf8');
+      console.log(`[OK] Created fast boot runner: ${autoStartBat}`);
+    } catch (e) {
+      console.error('[ERROR] Failed to write boot runner scripts:', e.message);
+      return false;
+    }
+
+    // 1) Try System-wide ONSTART Scheduled Task (boots before login when running as Admin)
+    const sysTaskCmd = `schtasks /Create /TN "SayanGatewayAutoStart" /TR "\\"${autoStartBat}\\"" /SC ONSTART /RU SYSTEM /RL HIGHEST /F`;
+    const sysTaskOk = runCmd(sysTaskCmd, { silent: true });
+    if (sysTaskOk) {
+      console.log('[OK] Registered Windows Boot Task (SayanGatewayAutoStart - starts automatically on power-on before login).');
+    } else {
+      console.log('[INFO] Could not register SYSTEM boot task (run manager-bot.bat as Administrator for pre-login boot). Registering logon fallback...');
+      const logonTaskCmd = `schtasks /Create /TN "SayanGatewayAutoStartLogon" /TR "wscript.exe \\"${hiddenVbs}\\"" /SC ONLOGON /F`;
+      runCmd(logonTaskCmd, { silent: true });
+    }
+
+    // 2) Also place silent launcher in Windows Startup folder as guaranteed fallback
+    const startupFolder = path.join(
+      process.env.APPDATA || 'C:\\',
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+      'Startup'
+    );
+    ensureDir(startupFolder);
+    const shortcutBatPath = path.join(startupFolder, 'sayan-gateway-autostart.bat');
+    const startupBatContent = `@echo off\r\nwscript.exe "${hiddenVbs}"\r\n`;
+    try {
+      fs.writeFileSync(shortcutBatPath, startupBatContent, 'utf8');
+      console.log(`[OK] Startup fallback created at: ${shortcutBatPath}`);
+    } catch (e) {
+      console.warn('[WARNING] Could not write Startup folder fallback:', e.message);
+    }
+
+    console.log('[OK] Sayan Gateway is configured to start automatically and instantly on Windows reboot without re-installation.');
+    return true;
+  } else {
+    const pm2 = getPm2Bin();
+    runCmd(`${pm2} startup`, { silent: true });
+    runCmd(`${pm2} save --force`, { silent: true });
+    return true;
+  }
+}
+
+// CLI Command Parser
+const action = process.argv[2];
+const args = process.argv.slice(3);
+const noRestart = args.includes('--no-restart');
+const param = args.find(a => !a.startsWith('--'));
+
+switch (action) {
+  case 'backup':
+    doBackup('manual_cli');
+    break;
+  case 'restore':
+    doRestore();
+    break;
+  case 'install':
+    doInstall();
+    break;
+  case 'update':
+    doUpdate(param, noRestart);
+    break;
+  case 'uninstall':
+    doUninstall();
+    break;
+  case 'restart':
+    doRestartPingFix();
+    break;
+  case 'autostart':
+    doAutoStart();
+    break;
+  default:
+    console.log(`
+Usage: node scripts/manager_cli.cjs <command> [param]
+
+Commands:
+  backup      - Back up configuration & storage
+  restore     - Restore from latest backup
+  install     - Install, build, start on port 5000 & enable Windows auto-start
+  update      - Auto-backup, pull from GitHub, rebuild & restart
+  uninstall   - Auto-backup and remove PM2 & auto-start services
+  restart     - Flush DNS and restart PM2 service
+  autostart   - Register instant auto-start on Windows reboot
+`);
+}
