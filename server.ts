@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import { fileURLToPath } from "url";
 import cors from "cors";
 import { exec, execFile } from "child_process";
 import sql from "mssql";
@@ -19,10 +20,13 @@ const portFlagIdx = cliArgs.findIndex(arg => arg === "--port" || arg === "-p");
 const cliPort = portFlagIdx !== -1 && cliArgs[portFlagIdx + 1] ? Number(cliArgs[portFlagIdx + 1]) : null;
 const PORT = Number(cliPort || process.env.PORT || 3000);
 
-// Resolve project root reliably even when Windows Startup/Task Scheduler launches dist/server.cjs from System32
-const IS_BUNDLED_SERVER = path.basename(__filename) === "server.cjs";
-const APP_ROOT = IS_BUNDLED_SERVER ? path.resolve(__dirname, "..") : __dirname;
-const DIST_DIR = IS_BUNDLED_SERVER ? __dirname : path.join(APP_ROOT, "dist");
+// Resolve project root reliably in both ESM (tsx server.ts) and CJS (dist/server.cjs)
+const CURRENT_FILENAME =
+  typeof __filename !== "undefined" ? __filename : fileURLToPath(import.meta.url);
+const CURRENT_DIRNAME = path.dirname(CURRENT_FILENAME);
+const IS_BUNDLED_SERVER = path.basename(CURRENT_FILENAME) === "server.cjs";
+const APP_ROOT = IS_BUNDLED_SERVER ? path.resolve(CURRENT_DIRNAME, "..") : CURRENT_DIRNAME;
+const DIST_DIR = IS_BUNDLED_SERVER ? CURRENT_DIRNAME : path.join(APP_ROOT, "dist");
 const PM2_HOME_DIR = path.join(APP_ROOT, ".pm2");
 
 function getPm2Env() {
