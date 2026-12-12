@@ -59,6 +59,7 @@ export interface AdminAuthStatus {
   needsSetup: boolean;
   authenticated: boolean;
   envPasscodeActive: boolean;
+  requiresUsername?: boolean;
   lockedUntil?: number | null;
 }
 

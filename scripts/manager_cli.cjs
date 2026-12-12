@@ -1,5 +1,7 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const readline = require('readline');
 const { execSync } = require('child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -221,7 +223,144 @@ function doRestore() {
   return true;
 }
 
-function doInstall() {
+function promptLine(questionText) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(questionText, (answer) => {
+      rl.close();
+      resolve(String(answer || '').trim());
+    });
+  });
+}
+
+function promptHidden(questionText) {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY) {
+      return resolve('');
+    }
+    process.stdout.write(questionText);
+    const chars = [];
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding('utf8');
+
+    const cleanup = () => {
+      process.stdin.removeListener('data', onData);
+      try { process.stdin.setRawMode(false); } catch (e) {}
+      process.stdin.pause();
+    };
+
+    const onData = (chunk) => {
+      for (const ch of chunk) {
+        if (ch === '\r' || ch === '\n') {
+          cleanup();
+          process.stdout.write('\n');
+          return resolve(chars.join(''));
+        }
+        if (ch === '\u0003') {
+          cleanup();
+          process.stdout.write('\n');
+          process.exit(130);
+        }
+        if (ch === '\u0008' || ch === '\u007f') {
+          if (chars.length > 0) {
+            chars.pop();
+            process.stdout.write('\b \b');
+          }
+          continue;
+        }
+        chars.push(ch);
+        process.stdout.write('*');
+      }
+    };
+
+    process.stdin.on('data', onData);
+  });
+}
+
+function saveAdminCredentialsToStorage(username, password) {
+  const storagePath = path.join(ROOT_DIR, 'gateway_storage.json');
+  let data = {};
+  if (fs.existsSync(storagePath)) {
+    try {
+      data = JSON.parse(fs.readFileSync(storagePath, 'utf8'));
+    } catch (e) {
+      data = {};
+    }
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = crypto.scryptSync(password, salt, 64).toString('hex');
+  data.adminAuth = {
+    username: username.toLowerCase(),
+    passwordHash,
+    salt,
+    createdAt: new Date().toISOString()
+  };
+  fs.writeFileSync(storagePath, JSON.stringify(data, null, 2), 'utf8');
+}
+
+async function promptAndSaveAdminCredentials(forceAsk = false) {
+  if (!process.stdin.isTTY || process.argv.includes('--no-prompt')) {
+    return;
+  }
+
+  const storagePath = path.join(ROOT_DIR, 'gateway_storage.json');
+  let existingAdmin = null;
+  if (fs.existsSync(storagePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(storagePath, 'utf8'));
+      existingAdmin = parsed.adminAuth || null;
+    } catch (e) {}
+  }
+
+  console.log('\n--- Admin Panel Credentials Setup ---');
+  if (existingAdmin && existingAdmin.passwordHash && !forceAsk) {
+    const overwrite = await promptLine(
+      `Admin account (${existingAdmin.username || 'configured'}) already exists. Reset username/password now? (y/N): `
+    );
+    if (overwrite.toLowerCase() !== 'y') {
+      console.log('[OK] Keeping existing admin credentials.');
+      return;
+    }
+  } else if (!forceAsk) {
+    const setupNow = await promptLine(
+      'Set Admin Panel Username & Password now? (Y/n, or press n to set via browser on first open): '
+    );
+    if (setupNow.toLowerCase() === 'n') {
+      console.log('[INFO] Skipped. You will be prompted to set them when you first open the panel.');
+      return;
+    }
+  }
+
+  let username = '';
+  while (username.length < 3) {
+    const entered = await promptLine('Admin Username (min 3 chars, default "admin"): ');
+    username = entered || 'admin';
+    if (username.length < 3) {
+      console.log('[WARN] Username must be at least 3 characters.');
+    }
+  }
+
+  let password = '';
+  while (true) {
+    password = await promptHidden('Admin Password (min 8 chars): ');
+    if (password.length < 8) {
+      console.log('[WARN] Password must be at least 8 characters.');
+      continue;
+    }
+    const confirm = await promptHidden('Confirm Admin Password: ');
+    if (password !== confirm) {
+      console.log('[WARN] Passwords do not match. Please try again.');
+      continue;
+    }
+    break;
+  }
+
+  saveAdminCredentialsToStorage(username, password);
+  console.log(`[OK] Admin credentials saved securely (hashed) for user "${username.toLowerCase()}".`);
+}
+
+async function doInstall() {
   console.log('\n[INFO] Starting full installation & setup...');
   ensureDir(PM2_HOME);
 
@@ -240,6 +379,8 @@ function doInstall() {
     process.exitCode = 1;
     return false;
   }
+
+  await promptAndSaveAdminCredentials(false);
 
   console.log('\nStep 3: Registering and starting PM2 service on Port 5000 (production mode)...');
   if (startOrReloadPm2()) {
@@ -523,44 +664,50 @@ WshShell.Run """${autoStartBat}""", 0, False
 }
 
 // CLI Command Parser
-const action = process.argv[2];
-const args = process.argv.slice(3);
-const noRestart = args.includes('--no-restart');
-const param = args.find(a => !a.startsWith('--'));
+(async () => {
+  const action = process.argv[2];
+  const args = process.argv.slice(3);
+  const noRestart = args.includes('--no-restart');
+  const param = args.find(a => !a.startsWith('--'));
 
-switch (action) {
-  case 'backup':
-    doBackup('manual_cli');
-    break;
-  case 'restore':
-    doRestore();
-    break;
-  case 'install':
-    doInstall();
-    break;
-  case 'update':
-    doUpdate(param, noRestart);
-    break;
-  case 'uninstall':
-    doUninstall();
-    break;
-  case 'restart':
-    doRestartPingFix();
-    break;
-  case 'autostart':
-    doAutoStart();
-    break;
-  default:
-    console.log(`
+  switch (action) {
+    case 'backup':
+      doBackup('manual_cli');
+      break;
+    case 'restore':
+      doRestore();
+      break;
+    case 'install':
+      await doInstall();
+      break;
+    case 'set-admin':
+      await promptAndSaveAdminCredentials(true);
+      break;
+    case 'update':
+      doUpdate(param, noRestart);
+      break;
+    case 'uninstall':
+      doUninstall();
+      break;
+    case 'restart':
+      doRestartPingFix();
+      break;
+    case 'autostart':
+      doAutoStart();
+      break;
+    default:
+      console.log(`
 Usage: node scripts/manager_cli.cjs <command> [param]
 
 Commands:
   backup      - Back up configuration & storage
   restore     - Restore from latest backup
-  install     - Install, build, start on port 5000 & enable Windows auto-start
+  install     - Install, configure admin login, build, start on port 5000 & enable Windows auto-start
+  set-admin   - Set or reset admin username & password
   update      - Auto-backup, pull from GitHub, rebuild & restart
   uninstall   - Auto-backup and remove PM2 & auto-start services
   restart     - Flush DNS and restart PM2 service
   autostart   - Register instant auto-start on Windows reboot
 `);
-}
+  }
+})();

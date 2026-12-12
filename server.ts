@@ -203,7 +203,7 @@ function loadStorage() {
     queries: defaultQueries,
     logs: [] as LogEntry[],
     securityAlerts: [] as SecurityAlert[],
-    adminAuth: null as { passwordHash: string; salt: string; createdAt: string } | null
+    adminAuth: null as { username?: string; passwordHash: string; salt: string; createdAt: string } | null
   };
 
   if (!fs.existsSync(DB_FILE)) {
@@ -214,6 +214,8 @@ function loadStorage() {
   try {
     const raw = fs.readFileSync(DB_FILE, "utf8");
     const parsed = JSON.parse(raw);
+    if (!parsed.localConfig || typeof parsed.localConfig !== "object") parsed.localConfig = defaultLocalConfig;
+    if (!parsed.dbConfig || typeof parsed.dbConfig !== "object") parsed.dbConfig = defaultDbConfig;
     if (!Array.isArray(parsed.securityAlerts)) parsed.securityAlerts = [];
     if (!Array.isArray(parsed.logs)) parsed.logs = [];
     if (!Array.isArray(parsed.keys)) parsed.keys = defaultKeys;
@@ -629,6 +631,17 @@ function getEnvAdminPasscode(): string {
   return (process.env.ADMIN_PASSCODE || "").trim();
 }
 
+function getEnvAdminUsername(): string {
+  return (process.env.ADMIN_USERNAME || "").trim();
+}
+
+function isUsernameRequired(): boolean {
+  if (getEnvAdminPasscode()) {
+    return Boolean(getEnvAdminUsername());
+  }
+  return Boolean(storage.adminAuth?.username);
+}
+
 function isSetupNeeded(): boolean {
   return !getEnvAdminPasscode() && !storage.adminAuth?.passwordHash;
 }
@@ -686,6 +699,7 @@ app.get("/api/auth/status", (req, res) => {
     needsSetup: isSetupNeeded(),
     authenticated: !isSetupNeeded() && isValidAdminSession(token),
     envPasscodeActive: Boolean(getEnvAdminPasscode()),
+    requiresUsername: isUsernameRequired(),
     lockedUntil
   });
 });
@@ -694,7 +708,14 @@ app.post("/api/auth/setup", (req, res) => {
   if (!isSetupNeeded()) {
     return res.status(403).json({
       success: false,
-      error: "رمز عبور مدیر قبلاً تنظیم شده است."
+      error: "نام کاربری و رمز عبور مدیر قبلاً تنظیم شده است."
+    });
+  }
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  if (rawUsername.length < 3 || rawUsername.length > 64) {
+    return res.status(400).json({
+      success: false,
+      error: "نام کاربری مدیر باید حداقل ۳ کاراکتر باشد."
     });
   }
   const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -706,6 +727,7 @@ app.post("/api/auth/setup", (req, res) => {
   }
   const { salt, hash } = hashPassword(password);
   storage.adminAuth = {
+    username: rawUsername.toLowerCase(),
     passwordHash: hash,
     salt,
     createdAt: new Date().toISOString()
@@ -715,7 +737,7 @@ app.post("/api/auth/setup", (req, res) => {
   res.json({
     success: true,
     token,
-    message: "رمز عبور مدیر با موفقیت ثبت و پنل ایمن‌سازی شد."
+    message: "نام کاربری و رمز عبور مدیر با موفقیت ثبت و پنل ایمن‌سازی شد."
   });
 });
 
@@ -724,7 +746,7 @@ app.post("/api/auth/login", (req, res) => {
     return res.status(400).json({
       success: false,
       needsSetup: true,
-      error: "ابتدا رمز عبور مدیر را تنظیم کنید."
+      error: "ابتدا نام کاربری و رمز عبور مدیر را تنظیم کنید."
     });
   }
   const ip = normalizeClientIp(req);
@@ -738,14 +760,25 @@ app.post("/api/auth/login", (req, res) => {
     });
   }
 
+  const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const envPass = getEnvAdminPasscode();
+  const envUser = getEnvAdminUsername();
   let valid = false;
 
   if (envPass) {
-    valid = safeEqualStrings(password, envPass);
+    const passOk = safeEqualStrings(password, envPass);
+    const userOk = envUser
+      ? username.length > 0 && safeEqualStrings(username.toLowerCase(), envUser.toLowerCase())
+      : true;
+    valid = passOk && userOk;
   } else if (storage.adminAuth?.passwordHash && storage.adminAuth?.salt) {
-    valid = verifyPasswordHash(password, storage.adminAuth.salt, storage.adminAuth.passwordHash);
+    const passOk = verifyPasswordHash(password, storage.adminAuth.salt, storage.adminAuth.passwordHash);
+    const expectedUser = storage.adminAuth.username;
+    const userOk = expectedUser
+      ? username.length > 0 && safeEqualStrings(username.toLowerCase(), expectedUser.toLowerCase())
+      : true;
+    valid = passOk && userOk;
   }
 
   if (!valid) {
@@ -766,7 +799,7 @@ app.post("/api/auth/login", (req, res) => {
       lockedUntil: lockedUntil || null,
       error: lockedUntil
         ? "ورود به مدت ۵ دقیقه مسدود شد."
-        : "رمز عبور ادمین اشتباه است."
+        : "نام کاربری یا رمز عبور ادمین اشتباه است."
     });
   }
 
@@ -794,6 +827,7 @@ app.post("/api/auth/change-password", requireAdminAuth, (req, res) => {
   }
   const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
   const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  const newUsername = typeof req.body?.newUsername === "string" ? req.body.newUsername.trim() : "";
   if (newPassword.length < 8) {
     return res.status(400).json({ success: false, error: "رمز جدید باید حداقل ۸ کاراکتر باشد." });
   }
@@ -802,12 +836,13 @@ app.post("/api/auth/change-password", requireAdminAuth, (req, res) => {
   }
   const { salt, hash } = hashPassword(newPassword);
   storage.adminAuth = {
+    username: newUsername.length >= 3 ? newUsername.toLowerCase() : storage.adminAuth.username,
     passwordHash: hash,
     salt,
     createdAt: new Date().toISOString()
   };
   saveStorage(storage, true);
-  res.json({ success: true, message: "رمز عبور ادمین با موفقیت تغییر کرد." });
+  res.json({ success: true, message: "اطلاعات ورود ادمین با موفقیت تغییر کرد." });
 });
 
 // Protect all internal panel & CLI management routes

@@ -110,6 +110,7 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authUsername, setAuthUsername] = useState<string>("");
   const [authPassword, setAuthPassword] = useState<string>("");
   const [authConfirmPassword, setAuthConfirmPassword] = useState<string>("");
   const [showAuthPassword, setShowAuthPassword] = useState<boolean>(false);
@@ -528,6 +529,11 @@ export default function App() {
   const handleAuthSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    const cleanUsername = authUsername.trim();
+    if (cleanUsername.length < 3) {
+      setAuthError("نام کاربری مدیر باید حداقل ۳ کاراکتر باشد.");
+      return;
+    }
     if (authPassword.length < 8) {
       setAuthError("رمز عبور مدیر باید حداقل ۸ کاراکتر باشد.");
       return;
@@ -541,16 +547,16 @@ export default function App() {
       const res = await fetch("/api/auth/setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: authPassword })
+        body: JSON.stringify({ username: cleanUsername, password: authPassword })
       });
       const data = await res.json();
       if (res.ok && data.success && data.token) {
         setAuthToken(data.token);
-        setAuthStatus({ needsSetup: false, authenticated: true, envPasscodeActive: false, lockedUntil: null });
+        setAuthStatus({ needsSetup: false, authenticated: true, envPasscodeActive: false, requiresUsername: true, lockedUntil: null });
         setAuthPassword("");
         setAuthConfirmPassword("");
       } else {
-        setAuthError(data.error || "ثبت رمز عبور با خطا مواجه شد.");
+        setAuthError(data.error || "ثبت اطلاعات مدیر با خطا مواجه شد.");
       }
     } catch {
       setAuthError("امکان برقراری ارتباط با سرور وجود ندارد.");
@@ -567,7 +573,7 @@ export default function App() {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: authPassword })
+        body: JSON.stringify({ username: authUsername.trim(), password: authPassword })
       });
       const data = await res.json();
       if (res.ok && data.success && data.token) {
@@ -576,11 +582,12 @@ export default function App() {
           needsSetup: false,
           authenticated: true,
           envPasscodeActive: prev?.envPasscodeActive || false,
+          requiresUsername: prev?.requiresUsername ?? false,
           lockedUntil: null
         }));
         setAuthPassword("");
       } else {
-        setAuthError(data.error || "رمز عبور اشتباه است.");
+        setAuthError(data.error || "نام کاربری یا رمز عبور اشتباه است.");
         if (data.lockedUntil) {
           setAuthStatus((prev) => prev ? { ...prev, lockedUntil: data.lockedUntil } : prev);
         }
@@ -893,6 +900,25 @@ export default function App() {
           )}
 
           <form onSubmit={isSetup ? handleAuthSetupSubmit : handleAuthLoginSubmit} className="space-y-4 text-xs">
+            {(isSetup || authStatus?.requiresUsername) && (
+              <div className="space-y-1.5">
+                <label className="block text-[11px] text-[#a1a1aa] font-medium">
+                  {isSetup ? "نام کاربری مدیر (حداقل ۳ کاراکتر):" : "نام کاربری مدیر:"}
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={isSetup ? 3 : 1}
+                  value={authUsername}
+                  onChange={(e) => setAuthUsername(e.target.value)}
+                  className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-3 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-left"
+                  dir="ltr"
+                  autoFocus
+                  placeholder="admin"
+                />
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <label className="block text-[11px] text-[#a1a1aa] font-medium">
                 {isSetup ? "رمز عبور مدیر (حداقل ۸ کاراکتر):" : "رمز عبور مدیر:"}
@@ -906,7 +932,7 @@ export default function App() {
                   onChange={(e) => setAuthPassword(e.target.value)}
                   className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-3 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-left pl-9"
                   dir="ltr"
-                  autoFocus
+                  autoFocus={!isSetup && !authStatus?.requiresUsername}
                   placeholder="••••••••"
                 />
                 <button
