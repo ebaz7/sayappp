@@ -1,6 +1,8 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import cors from "cors";
 import { exec, execFile } from "child_process";
@@ -9,6 +11,8 @@ import {
   SayanLocalConfig, 
   DatabaseConfig, 
   ApiKey, 
+  KeyLockMode,
+  SecurityAlert,
   SayanReportQuery, 
   LogEntry 
 } from "./src/types.ts";
@@ -47,11 +51,52 @@ function isValidGitUrl(url: string): boolean {
   return /^(https?:\/\/|git@)[a-zA-Z0-9._:/@-]+(?:\.git)?$/.test(url.trim());
 }
 
-app.use(cors());
+// Origin-restricted CORS for authenticated admin routes; external API routes are server-to-server
+app.use((req, res, next) => {
+  const isAdminPath =
+    req.path.startsWith("/api/gateway") ||
+    req.path.startsWith("/api/manager") ||
+    req.path.startsWith("/api/auth");
+
+  if (!isAdminPath) {
+    return cors()(req, res, next);
+  }
+
+  const origin = req.headers.origin;
+  if (!origin) return next();
+
+  const forwardedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+  let originHost = "";
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    return res.status(403).json({ success: false, error: "Invalid Origin" });
+  }
+
+  const isLocal =
+    originHost.startsWith("localhost:") ||
+    originHost.startsWith("127.0.0.1:") ||
+    originHost === "localhost" ||
+    originHost === "127.0.0.1";
+
+  if (originHost === forwardedHost || isLocal) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    return next();
+  }
+
+  return res.status(403).json({ success: false, error: "Cross-origin admin request blocked" });
+});
+
 app.use(express.json());
 
 // Path for permanent / local storage
-const DB_FILE = path.join(APP_ROOT, "gateway_storage.json");
+const DB_FILE = process.env.SAYAN_STORAGE_FILE
+  ? path.resolve(process.env.SAYAN_STORAGE_FILE)
+  : path.join(APP_ROOT, "gateway_storage.json");
 
 // Helper inside server to ensure default config exists
 function loadStorage() {
@@ -102,27 +147,43 @@ function loadStorage() {
     {
       id: "key-1",
       name: "کانال وب‌سایت اصلی شرکت",
-      key: "s_gate_live_73f08a91b2c",
+      key: `s_gate_live_${crypto.randomBytes(20).toString("hex")}`,
       status: "active",
       createdAt: new Date().toISOString(),
-      scope: "all",
-      requestCount: 142
+      scope: "reports_only",
+      requestCount: 0,
+      expectedAppId: "company-web-store",
+      lockMode: "tofu_ip_app",
+      boundIp: null,
+      boundAppId: null,
+      lockedAt: null,
+      requireSignature: false,
+      appSecret: `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+      blockedAttempts: 0
     },
     {
       id: "key-2",
       name: "اپلیکیشن موبایل فروشگاهی",
-      key: "s_gate_live_94ea12cb40f",
+      key: `s_gate_live_${crypto.randomBytes(20).toString("hex")}`,
       status: "active",
       createdAt: new Date().toISOString(),
       scope: "readonly",
-      requestCount: 38
+      requestCount: 0,
+      expectedAppId: "mobile-shop-app",
+      lockMode: "tofu_ip_app",
+      boundIp: null,
+      boundAppId: null,
+      lockedAt: null,
+      requireSignature: false,
+      appSecret: `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+      blockedAttempts: 0
     }
   ];
 
   const defaultLocalConfig: SayanLocalConfig = {
     baseUrl: "http://localhost:5000/api/v1",
-    token: "Bearer eYJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-    useProxy: true
+    token: "",
+    useProxy: false
   };
 
   const defaultDbConfig: DatabaseConfig = {
@@ -140,7 +201,9 @@ function loadStorage() {
     dbConfig: defaultDbConfig,
     keys: defaultKeys,
     queries: defaultQueries,
-    logs: [] as LogEntry[]
+    logs: [] as LogEntry[],
+    securityAlerts: [] as SecurityAlert[],
+    adminAuth: null as { passwordHash: string; salt: string; createdAt: string } | null
   };
 
   if (!fs.existsSync(DB_FILE)) {
@@ -150,7 +213,24 @@ function loadStorage() {
 
   try {
     const raw = fs.readFileSync(DB_FILE, "utf8");
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.securityAlerts)) parsed.securityAlerts = [];
+    if (!Array.isArray(parsed.logs)) parsed.logs = [];
+    if (!Array.isArray(parsed.keys)) parsed.keys = defaultKeys;
+    if (!Array.isArray(parsed.queries)) parsed.queries = defaultQueries;
+    if (parsed.adminAuth === undefined) parsed.adminAuth = null;
+    // Upgrade legacy keys safely with TOFU defaults
+    parsed.keys = parsed.keys.map((k: ApiKey) => ({
+      ...k,
+      lockMode: k.lockMode || "tofu_ip_app",
+      boundIp: k.boundIp ?? null,
+      boundAppId: k.boundAppId ?? null,
+      lockedAt: k.lockedAt ?? null,
+      requireSignature: Boolean(k.requireSignature),
+      appSecret: k.appSecret || `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+      blockedAttempts: k.blockedAttempts || 0
+    }));
+    return parsed;
   } catch (e) {
     console.error("Failed to parse gateway_storage.json, using defaults", e);
     return defaultData;
@@ -163,6 +243,9 @@ let saveStorageTimeout: NodeJS.Timeout | null = null;
 function saveStorage(data: any, immediate = false) {
   if (data.logs && data.logs.length > 100) {
     data.logs = data.logs.slice(0, 100);
+  }
+  if (data.securityAlerts && data.securityAlerts.length > 100) {
+    data.securityAlerts = data.securityAlerts.slice(0, 100);
   }
 
   if (immediate) {
@@ -434,6 +517,303 @@ function executeSimulatedQuery(queryText: string): any[] {
 }
 
 
+// --- SECURITY HELPERS & ADMIN AUTHENTICATION ---
+
+function normalizeIpString(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("::ffff:")) return trimmed.slice(7);
+  if (trimmed === "::1") return "127.0.0.1";
+  return trimmed || "unknown";
+}
+
+function normalizeClientIp(req: express.Request): string {
+  const socketIp = normalizeIpString(req.socket.remoteAddress || req.ip || "unknown");
+  const trustForwarded = process.env.TRUST_PROXY === "true" || socketIp === "127.0.0.1";
+  if (trustForwarded) {
+    const fwd = req.headers["x-forwarded-for"];
+    if (Array.isArray(fwd) && fwd[0]) return normalizeIpString(fwd[0]);
+    if (typeof fwd === "string" && fwd.trim().length > 0) {
+      return normalizeIpString(fwd.split(",")[0]);
+    }
+  }
+  return socketIp;
+}
+
+function recordSecurityAlert(alert: Omit<SecurityAlert, "id" | "timestamp">) {
+  const entry: SecurityAlert = {
+    id: `sec-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+    timestamp: new Date().toISOString(),
+    ...alert
+  };
+  if (!Array.isArray(storage.securityAlerts)) storage.securityAlerts = [];
+  storage.securityAlerts.unshift(entry);
+  if (storage.securityAlerts.length > 100) {
+    storage.securityAlerts = storage.securityAlerts.slice(0, 100);
+  }
+  saveStorage(storage, true);
+}
+
+function validateReadOnlySql(rawSql: unknown): { ok: boolean; error?: string } {
+  if (typeof rawSql !== "string") {
+    return { ok: false, error: "ساختار کوئری معتبر نیست." };
+  }
+  const trimmed = rawSql.trim();
+  if (!trimmed) {
+    return { ok: false, error: "متن کوئری خالی است." };
+  }
+  if (trimmed.length > 4000) {
+    return { ok: false, error: "طول کوئری بیش از حد مجاز است." };
+  }
+  // Block SQL comments which can hide malicious statements or bypass filters
+  if (trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
+    return { ok: false, error: "استفاده از کامنت‌های SQL (-- یا /* */) مجاز نیست." };
+  }
+  // Strip single-quoted string literals before structural checks
+  const withoutStrings = trimmed.replace(/'(?:''|[^'])*'/g, "''");
+  // Allow at most a single trailing semicolon; block stacked multi-statements
+  const bodyNoTrailingSemi = withoutStrings.replace(/;\s*$/, "");
+  if (bodyNoTrailingSemi.includes(";")) {
+    return { ok: false, error: "اجرای چند دستور هم‌زمان (Stacked Queries با ;) مجاز نیست." };
+  }
+  // Must start with SELECT or WITH (read-only CTE)
+  if (!/^(select|with)\b/i.test(bodyNoTrailingSemi)) {
+    return { ok: false, error: "فقط دستورات خواندنی SELECT یا WITH مجاز هستند." };
+  }
+  const forbiddenTokens = [
+    "drop", "delete", "truncate", "update", "insert", "alter", "create",
+    "exec", "execute", "merge", "bulk", "openrowset", "opendatasource",
+    "openquery", "openxml", "into", "backup", "restore", "shutdown",
+    "kill", "grant", "revoke", "deny", "waitfor", "dbcc", "reconfigure"
+  ];
+  for (const kw of forbiddenTokens) {
+    const re = new RegExp(`\\b${kw}\\b`, "i");
+    if (re.test(bodyNoTrailingSemi)) {
+      return { ok: false, error: `دستور یا کلیدواژه غیرمجاز (${kw.toUpperCase()}) مسدود شد.` };
+    }
+  }
+  if (/\b(xp_|sp_cmd|sp_configure|sp_oacreate|sp_addlogin|sp_addsrvrolemember)\w*/i.test(bodyNoTrailingSemi)) {
+    return { ok: false, error: "فراخوانی روال‌های سیستمی SQL Server مسدود شد." };
+  }
+  return { ok: true };
+}
+
+function hashPassword(password: string, salt?: string) {
+  const actualSalt = salt || crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, actualSalt, 64).toString("hex");
+  return { salt: actualSalt, hash: derived };
+}
+
+function verifyPasswordHash(password: string, salt: string, expectedHash: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expectedHash, "hex");
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a).digest();
+  const hashB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const adminSessions = new Map<string, { expiresAt: number; ip: string }>();
+const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
+const externalRateMap = new Map<string, { count: number; resetAt: number }>();
+
+function getEnvAdminPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || "").trim();
+}
+
+function isSetupNeeded(): boolean {
+  return !getEnvAdminPasscode() && !storage.adminAuth?.passwordHash;
+}
+
+function extractBearerToken(req: express.Request): string {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  return "";
+}
+
+function isValidAdminSession(token: string): boolean {
+  if (!token) return false;
+  const session = adminSessions.get(token);
+  if (!session) return false;
+  if (Date.now() > session.expiresAt) {
+    adminSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function createAdminSession(ip: string): string {
+  const token = crypto.randomBytes(32).toString("hex");
+  adminSessions.set(token, { expiresAt: Date.now() + ADMIN_SESSION_TTL_MS, ip });
+  return token;
+}
+
+function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (isSetupNeeded()) {
+    return res.status(401).json({
+      success: false,
+      needsSetup: true,
+      error: "رمز عبور مدیر سیستم هنوز تنظیم نشده است."
+    });
+  }
+  const token = extractBearerToken(req);
+  if (!isValidAdminSession(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "نشست مدیریتی معتبر نیست یا منقضی شده است. لطفاً وارد شوید."
+    });
+  }
+  next();
+}
+
+// Auth Endpoints (Public status/setup/login/logout)
+app.get("/api/auth/status", (req, res) => {
+  const ip = normalizeClientIp(req);
+  const attempt = loginAttempts.get(ip);
+  const lockedUntil = attempt && attempt.lockedUntil > Date.now() ? attempt.lockedUntil : null;
+  const token = extractBearerToken(req);
+  res.json({
+    needsSetup: isSetupNeeded(),
+    authenticated: !isSetupNeeded() && isValidAdminSession(token),
+    envPasscodeActive: Boolean(getEnvAdminPasscode()),
+    lockedUntil
+  });
+});
+
+app.post("/api/auth/setup", (req, res) => {
+  if (!isSetupNeeded()) {
+    return res.status(403).json({
+      success: false,
+      error: "رمز عبور مدیر قبلاً تنظیم شده است."
+    });
+  }
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (password.length < 8) {
+    return res.status(400).json({
+      success: false,
+      error: "رمز عبور باید حداقل ۸ کاراکتر باشد."
+    });
+  }
+  const { salt, hash } = hashPassword(password);
+  storage.adminAuth = {
+    passwordHash: hash,
+    salt,
+    createdAt: new Date().toISOString()
+  };
+  saveStorage(storage, true);
+  const token = createAdminSession(normalizeClientIp(req));
+  res.json({
+    success: true,
+    token,
+    message: "رمز عبور مدیر با موفقیت ثبت و پنل ایمن‌سازی شد."
+  });
+});
+
+app.post("/api/auth/login", (req, res) => {
+  if (isSetupNeeded()) {
+    return res.status(400).json({
+      success: false,
+      needsSetup: true,
+      error: "ابتدا رمز عبور مدیر را تنظیم کنید."
+    });
+  }
+  const ip = normalizeClientIp(req);
+  const now = Date.now();
+  const attempt = loginAttempts.get(ip);
+  if (attempt && attempt.lockedUntil > now) {
+    return res.status(429).json({
+      success: false,
+      lockedUntil: attempt.lockedUntil,
+      error: "تعداد تلاش‌های ناموفق بیش از حد مجاز است. چند دقیقه دیگر تلاش کنید."
+    });
+  }
+
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const envPass = getEnvAdminPasscode();
+  let valid = false;
+
+  if (envPass) {
+    valid = safeEqualStrings(password, envPass);
+  } else if (storage.adminAuth?.passwordHash && storage.adminAuth?.salt) {
+    valid = verifyPasswordHash(password, storage.adminAuth.salt, storage.adminAuth.passwordHash);
+  }
+
+  if (!valid) {
+    const nextCount = (attempt?.count || 0) + 1;
+    const lockedUntil = nextCount >= 5 ? now + 5 * 60 * 1000 : 0;
+    loginAttempts.set(ip, { count: nextCount, lockedUntil });
+    recordSecurityAlert({
+      type: "admin_auth_failed",
+      severity: nextCount >= 5 ? "critical" : "high",
+      ip,
+      endpoint: "/api/auth/login",
+      message: nextCount >= 5
+        ? `قفل ۵ دقیقه‌ای ورود به پنل ادمین به دلیل ${nextCount} تلاش ناموفق از IP ${ip}`
+        : `تلاش ناموفق برای ورود به پنل ادمین از IP ${ip}`
+    });
+    return res.status(401).json({
+      success: false,
+      lockedUntil: lockedUntil || null,
+      error: lockedUntil
+        ? "ورود به مدت ۵ دقیقه مسدود شد."
+        : "رمز عبور ادمین اشتباه است."
+    });
+  }
+
+  loginAttempts.delete(ip);
+  const token = createAdminSession(ip);
+  res.json({
+    success: true,
+    token,
+    message: "ورود به پنل مدیریت با موفقیت انجام شد."
+  });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) adminSessions.delete(token);
+  res.json({ success: true });
+});
+
+app.post("/api/auth/change-password", requireAdminAuth, (req, res) => {
+  if (getEnvAdminPasscode()) {
+    return res.status(400).json({
+      success: false,
+      error: "رمز ادمین از طریق متغیر محیطی ADMIN_PASSCODE سرور کنترل می‌شود."
+    });
+  }
+  const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
+  const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  if (newPassword.length < 8) {
+    return res.status(400).json({ success: false, error: "رمز جدید باید حداقل ۸ کاراکتر باشد." });
+  }
+  if (!storage.adminAuth || !verifyPasswordHash(currentPassword, storage.adminAuth.salt, storage.adminAuth.passwordHash)) {
+    return res.status(401).json({ success: false, error: "رمز عبور فعلی صحیح نیست." });
+  }
+  const { salt, hash } = hashPassword(newPassword);
+  storage.adminAuth = {
+    passwordHash: hash,
+    salt,
+    createdAt: new Date().toISOString()
+  };
+  saveStorage(storage, true);
+  res.json({ success: true, message: "رمز عبور ادمین با موفقیت تغییر کرد." });
+});
+
+// Protect all internal panel & CLI management routes
+app.use("/api/gateway", requireAdminAuth);
+app.use("/api/manager", requireAdminAuth);
+
 // --- INTERNAL PANEL APIS ---
 
 // Get Status
@@ -563,7 +943,18 @@ app.post("/api/gateway/backup/import", async (req, res) => {
       }
       storage.dbConfig = { ...storage.dbConfig, ...backup.dbConfig };
     }
-    if (Array.isArray(backup.keys)) storage.keys = backup.keys;
+    if (Array.isArray(backup.keys)) {
+      storage.keys = backup.keys.map((k: ApiKey) => ({
+        ...k,
+        lockMode: k.lockMode || "tofu_ip_app",
+        boundIp: k.boundIp ?? null,
+        boundAppId: k.boundAppId ?? null,
+        lockedAt: k.lockedAt ?? null,
+        requireSignature: Boolean(k.requireSignature),
+        appSecret: k.appSecret || `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+        blockedAttempts: k.blockedAttempts || 0
+      }));
+    }
     if (Array.isArray(backup.queries)) storage.queries = backup.queries;
     if (backup.biConfig) storage.biConfig = backup.biConfig;
 
@@ -597,7 +988,7 @@ app.get("/api/gateway/github/status", (req, res) => {
     }
     res.json({
       success: true,
-      repoUrl: repoUrl || "https://github.com/mohammad7375eh/sayan-gateway-management-panel.git",
+      repoUrl: repoUrl || "https://github.com/ebaz7/amfer.git",
       lastCommit,
       hasGit: !err
     });
@@ -677,13 +1068,22 @@ app.get("/api/gateway/biconfig", (req, res) => {
 
 app.post("/api/gateway/biconfig", async (req, res) => {
   const { reportKey, query } = req.body;
+  if (typeof reportKey !== "string" || !reportKey.trim()) {
+    return res.status(400).json({ success: false, error: "شناسه گزارش نامعتبر است." });
+  }
+  if (typeof query === "string" && query.trim()) {
+    const sqlValidation = validateReadOnlySql(query);
+    if (!sqlValidation.ok) {
+      return res.status(400).json({ success: false, error: sqlValidation.error });
+    }
+  }
   if (!storage.biConfig) {
     storage.biConfig = {};
   }
   if (!storage.biConfig[reportKey]) {
     storage.biConfig[reportKey] = {};
   }
-  storage.biConfig[reportKey].query = query;
+  storage.biConfig[reportKey].query = typeof query === "string" ? query : "";
   saveStorage(storage);
   res.json({ success: true, biConfig: storage.biConfig });
 });
@@ -728,38 +1128,67 @@ app.post("/api/gateway/config", async (req, res) => {
   });
 });
 
+// Security Alerts Management
+app.get("/api/gateway/security/alerts", (req, res) => {
+  res.json(storage.securityAlerts || []);
+});
+
+app.post("/api/gateway/security/alerts/clear", (req, res) => {
+  storage.securityAlerts = [];
+  saveStorage(storage, true);
+  res.json({ success: true, message: "هشدارهای امنیتی پاکسازی شدند." });
+});
+
 // Keys Management
 app.get("/api/gateway/keys", (req, res) => {
   res.json(storage.keys);
 });
 
 app.post("/api/gateway/keys", (req, res) => {
-  const { name, scope } = req.body;
-  if (!name) {
+  const { name, scope, expectedAppId, lockMode, boundIp, requireSignature } = req.body;
+  if (!name || typeof name !== "string" || !name.trim()) {
     return res.status(400).json({ error: "نام کلید الزامی است" });
   }
+  const cleanAppId = typeof expectedAppId === "string" ? expectedAppId.trim() : "";
+  if (!cleanAppId) {
+    return res.status(400).json({ error: "شناسه اختصاصی اپلیکیشن (App ID) الزامی است تا کلید منحصربه‌فرد یک اپ باشد." });
+  }
 
-  // Generate a random-looking elegant API key string
-  const customRandom = Math.random().toString(36).substring(2, 10);
+  const allowedModes: KeyLockMode[] = ["tofu_ip_app", "app_only", "strict_prebound"];
+  const chosenMode: KeyLockMode = allowedModes.includes(lockMode) ? lockMode : "tofu_ip_app";
+  const cleanBoundIp = typeof boundIp === "string" && boundIp.trim() ? boundIp.trim() : null;
+
+  if (chosenMode === "strict_prebound" && !cleanBoundIp) {
+    return res.status(400).json({ error: "در حالت قفل دستی پیش‌فرض، وارد کردن IP مجاز الزامی است." });
+  }
+
   const newKey: ApiKey = {
-    id: "key-" + Date.now(),
-    name: name,
-    key: `s_gate_live_${customRandom}${Date.now().toString(36).substring(4)}`,
+    id: "key-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex"),
+    name: name.trim(),
+    key: `s_gate_live_${crypto.randomBytes(20).toString("hex")}`,
     status: "active",
     createdAt: new Date().toISOString(),
-    scope: scope || "all",
-    requestCount: 0
+    scope: scope === "all" || scope === "readonly" || scope === "reports_only" ? scope : "reports_only",
+    requestCount: 0,
+    expectedAppId: cleanAppId,
+    lockMode: chosenMode,
+    boundIp: chosenMode === "strict_prebound" ? cleanBoundIp : null,
+    boundAppId: chosenMode === "strict_prebound" ? cleanAppId : null,
+    lockedAt: chosenMode === "strict_prebound" ? new Date().toISOString() : null,
+    requireSignature: Boolean(requireSignature),
+    appSecret: `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+    blockedAttempts: 0
   };
 
   storage.keys.unshift(newKey);
-  saveStorage(storage);
+  saveStorage(storage, true);
   res.json(newKey);
 });
 
 app.delete("/api/gateway/keys/:id", (req, res) => {
   const { id } = req.params;
   storage.keys = storage.keys.filter((k: ApiKey) => k.id !== id);
-  saveStorage(storage);
+  saveStorage(storage, true);
   res.json({ success: true, message: "کلید با موفقیت حذف شد" });
 });
 
@@ -768,11 +1197,51 @@ app.put("/api/gateway/keys/:id/toggle", (req, res) => {
   const keyIndex = storage.keys.findIndex((k: ApiKey) => k.id === id);
   if (keyIndex !== -1) {
     storage.keys[keyIndex].status = storage.keys[keyIndex].status === "active" ? "revoked" : "active";
-    saveStorage(storage);
+    saveStorage(storage, true);
     res.json(storage.keys[keyIndex]);
   } else {
     res.status(404).json({ error: "کلید پیدا نشد" });
   }
+});
+
+app.post("/api/gateway/keys/:id/unlock", (req, res) => {
+  const { id } = req.params;
+  const keyIndex = storage.keys.findIndex((k: ApiKey) => k.id === id);
+  if (keyIndex === -1) {
+    return res.status(404).json({ error: "کلید پیدا نشد" });
+  }
+  storage.keys[keyIndex].boundIp = null;
+  storage.keys[keyIndex].boundAppId = null;
+  storage.keys[keyIndex].lockedAt = null;
+  if (storage.keys[keyIndex].lockMode === "strict_prebound") {
+    storage.keys[keyIndex].lockMode = "tofu_ip_app";
+  }
+  saveStorage(storage, true);
+  res.json({
+    success: true,
+    key: storage.keys[keyIndex],
+    message: "قفل IP و اپلیکیشن این کلید باز شد و در اولین اتصال بعدی دوباره قفل خواهد شد."
+  });
+});
+
+app.post("/api/gateway/keys/:id/rotate", (req, res) => {
+  const { id } = req.params;
+  const keyIndex = storage.keys.findIndex((k: ApiKey) => k.id === id);
+  if (keyIndex === -1) {
+    return res.status(404).json({ error: "کلید پیدا نشد" });
+  }
+  storage.keys[keyIndex].key = `s_gate_live_${crypto.randomBytes(20).toString("hex")}`;
+  storage.keys[keyIndex].appSecret = `s_sec_${crypto.randomBytes(24).toString("hex")}`;
+  storage.keys[keyIndex].boundIp = null;
+  storage.keys[keyIndex].boundAppId = null;
+  storage.keys[keyIndex].lockedAt = null;
+  storage.keys[keyIndex].status = "active";
+  saveStorage(storage, true);
+  res.json({
+    success: true,
+    key: storage.keys[keyIndex],
+    message: "کلید جدید تولید شد و قفل قبلی بازنشانی گردید."
+  });
 });
 
 // Reports / Queries management
@@ -786,17 +1255,22 @@ app.post("/api/gateway/queries", (req, res) => {
     return res.status(400).json({ error: "نام و متن کوئری الزامی است" });
   }
 
+  const sqlValidation = validateReadOnlySql(queryText);
+  if (!sqlValidation.ok) {
+    return res.status(400).json({ error: sqlValidation.error });
+  }
+
   const newQuery: SayanReportQuery = {
     id: "q-" + Date.now(),
-    name,
-    queryText,
-    description: description || "",
+    name: String(name).trim(),
+    queryText: String(queryText).trim(),
+    description: typeof description === "string" ? description : "",
     category: category || "فروش",
     isCustom: true
   };
 
   storage.queries.push(newQuery);
-  saveStorage(storage);
+  saveStorage(storage, true);
   res.json(newQuery);
 });
 
@@ -1367,6 +1841,21 @@ app.post("/api/gateway/query/test", async (req, res) => {
     return res.status(400).json({ error: "متن کوئری تعریف نشده است" });
   }
 
+  const sqlValidation = validateReadOnlySql(queryText);
+  if (!sqlValidation.ok) {
+    recordSecurityAlert({
+      type: "sql_blocked",
+      severity: "high",
+      ip: normalizeClientIp(req),
+      endpoint: "/api/gateway/query/test",
+      message: sqlValidation.error || "کوئری غیرمجاز در کنسول تست مسدود شد."
+    });
+    return res.status(400).json({
+      success: false,
+      error: sqlValidation.error
+    });
+  }
+
   const start = Date.now();
   
   // 1. If Sayan Web/API Proxy mode is enabled, execute the query through Sayan's real API
@@ -1678,8 +2167,8 @@ app.get(["/api/external/v1/ping", "/api/v1/ping", "/api/v1", "/api/v1/"], (req, 
     timestamp: new Date().toISOString(),
     method: "GET",
     url: req.url,
-    endpoint: req.url,
-    ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || "unknown"),
+    endpoint: req.path,
+    ip: normalizeClientIp(req),
     status: 200,
     responseTime: 0,
     message: "تست اتصال موفقیت‌آمیز (Ping)",
@@ -1705,64 +2194,233 @@ app.get(["/api/external/v1/ping", "/api/v1/ping", "/api/v1", "/api/v1/"], (req, 
   });
 });
 
-// 1. Gateway Middleware for All Protected v1 Routes
+// 1. Gateway Middleware for All Protected v1 Routes (Zero-Trust App + TOFU IP Binding)
 app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
-  // Skip ping and base path from auth logic
-  if (req.url.endsWith("/ping") || req.url === "/api/v1" || req.url === "/api/v1/") return next();
+  // Skip exact ping and base paths from auth logic (never match query string suffixes)
+  if (
+    req.path === "/api/external/v1/ping" ||
+    req.path === "/api/v1/ping" ||
+    req.path === "/api/v1" ||
+    req.path === "/api/v1/"
+  ) {
+    return next();
+  }
+
+  const clientIp = normalizeClientIp(req);
+  const nowMs = Date.now();
+
+  // Per-IP sliding window rate limiter (max 120 requests/min)
+  const rl = externalRateMap.get(clientIp);
+  if (!rl || nowMs > rl.resetAt) {
+    externalRateMap.set(clientIp, { count: 1, resetAt: nowMs + 60_000 });
+  } else {
+    rl.count += 1;
+    if (rl.count > 120) {
+      recordSecurityAlert({
+        type: "rate_limited",
+        severity: "high",
+        ip: clientIp,
+        endpoint: req.originalUrl || req.url,
+        message: `محدودیت نرخ درخواست (Rate Limit) از IP ${clientIp} فعال شد.`
+      });
+      return res.status(429).json({
+        success: false,
+        error: "Too Many Requests",
+        message: "تعداد درخواست‌ها بیش از حد مجاز است."
+      });
+    }
+  }
 
   let providedKey = "";
-  // Check Header
   if (req.headers.authorization && req.headers.authorization.startsWith("Bearer ")) {
     providedKey = req.headers.authorization.substring(7).trim();
-  } 
-  // Check alternative header
-  else if (req.headers['x-api-key']) {
-    providedKey = String(req.headers['x-api-key']).trim();
-  }
-  // Check Query Param
-  else if (req.query.apiKey) {
-    providedKey = String(req.query.apiKey).trim();
+  } else if (req.headers["x-api-key"]) {
+    providedKey = String(req.headers["x-api-key"]).trim();
   }
 
-  const foundKey = storage.keys.find((k: ApiKey) => k.key === providedKey);
-  
-  // CRITICAL: Log every single attempt to the monitor
+  const providedAppId = String(req.headers["x-app-id"] || "").trim();
+
+  const foundKey = providedKey
+    ? storage.keys.find((k: ApiKey) => k.key.length === providedKey.length && safeEqualStrings(k.key, providedKey))
+    : undefined;
+
+  const rejectRequest = (
+    statusCode: number,
+    errorCode: string,
+    userMessage: string,
+    alertType?: SecurityAlert["type"],
+    severity: SecurityAlert["severity"] = "high"
+  ) => {
+    const hitLog: LogEntry = {
+      id: `api-hit-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+      timestamp: new Date().toISOString(),
+      method: req.method,
+      url: req.url,
+      endpoint: req.originalUrl || req.url,
+      ip: clientIp,
+      status: statusCode,
+      responseTime: 0,
+      error: userMessage,
+      message: userMessage,
+      apiKeyName: foundKey?.name,
+      source: "api-gateway-v1"
+    };
+    storage.logs.unshift(hitLog);
+    if (storage.logs.length > 100) storage.logs.pop();
+
+    if (foundKey && alertType && alertType !== "invalid_key") {
+      foundKey.blockedAttempts = (foundKey.blockedAttempts || 0) + 1;
+    }
+
+    if (alertType) {
+      recordSecurityAlert({
+        type: alertType,
+        severity,
+        ip: clientIp,
+        appId: providedAppId || undefined,
+        keyId: foundKey?.id,
+        keyName: foundKey?.name,
+        endpoint: req.originalUrl || req.url,
+        message: userMessage
+      });
+    } else {
+      saveStorage(storage);
+    }
+
+    return res.status(statusCode).json({
+      success: false,
+      error: errorCode,
+      message: userMessage
+    });
+  };
+
+  if (!foundKey) {
+    return rejectRequest(
+      403,
+      "Authentication Failed",
+      providedKey
+        ? `تلاش با کلید API نامعتبر (${providedKey.substring(0, 8)}...) از IP ${clientIp}`
+        : `درخواست بدون کلید دسترسی از IP ${clientIp}`,
+      "invalid_key",
+      "high"
+    );
+  }
+
+  if (foundKey.status !== "active") {
+    return rejectRequest(
+      403,
+      "Key Revoked",
+      `این کلید API (${foundKey.name}) غیرفعال شده است.`
+    );
+  }
+
+  // Enforce unique App ID presence & match
+  if (!providedAppId) {
+    return rejectRequest(
+      403,
+      "App ID Required",
+      `کلید ${foundKey.name} منحصربه‌فرد یک اپ است؛ ارسال هدر X-App-Id الزامی است.`,
+      "app_mismatch",
+      "medium"
+    );
+  }
+
+  if (foundKey.expectedAppId && providedAppId !== foundKey.expectedAppId) {
+    return rejectRequest(
+      403,
+      "App ID Mismatch",
+      `کلید ${foundKey.name} متعلق به اپ «${foundKey.expectedAppId}» است؛ درخواست از اپ غیرمجاز «${providedAppId}» (${clientIp}) مسدود شد.`,
+      "app_mismatch",
+      "critical"
+    );
+  }
+
+  // Optional HMAC-SHA256 replay-resistant signature verification
+  if (foundKey.requireSignature) {
+    const tsHeader = String(req.headers["x-timestamp"] || "").trim();
+    const sigHeader = String(req.headers["x-signature"] || "").trim();
+    const tsNum = Number(tsHeader);
+    if (!tsHeader || !sigHeader || !Number.isFinite(tsNum) || Math.abs(nowMs - tsNum) > 5 * 60 * 1000) {
+      return rejectRequest(
+        403,
+        "Signature Expired or Missing",
+        `امضای دیجیتال زمان‌دار (X-Timestamp / X-Signature) برای کلید ${foundKey.name} معتبر نیست یا منقضی شده است.`,
+        "signature_failed",
+        "critical"
+      );
+    }
+    const payload = `${tsHeader}.${req.method.toUpperCase()}.${req.path}.${providedAppId}`;
+    const expectedSig = crypto
+      .createHmac("sha256", foundKey.appSecret || "")
+      .update(payload)
+      .digest("hex");
+    if (sigHeader.length !== expectedSig.length || !safeEqualStrings(sigHeader.toLowerCase(), expectedSig.toLowerCase())) {
+      return rejectRequest(
+        403,
+        "Invalid Signature",
+        `امضای دیجیتال HMAC برای کلید ${foundKey.name} از IP ${clientIp} رد شد.`,
+        "signature_failed",
+        "critical"
+      );
+    }
+  }
+
+  // Trust-On-First-Use (TOFU) & Strict Prebound Locking
+  const lockMode: KeyLockMode = foundKey.lockMode || "tofu_ip_app";
+
+  if (!foundKey.boundAppId && !foundKey.boundIp) {
+    if (lockMode === "strict_prebound") {
+      return rejectRequest(
+        403,
+        "Key Not Prebound",
+        `این کلید هنوز به IP مشخص متصل نشده است.`,
+        "ip_mismatch",
+        "medium"
+      );
+    }
+    // First valid call: atomically bind key to this App ID + IP!
+    foundKey.boundAppId = providedAppId;
+    foundKey.boundIp = lockMode === "app_only" ? null : clientIp;
+    foundKey.lockedAt = new Date().toISOString();
+    saveStorage(storage, true);
+  } else {
+    if (foundKey.boundAppId && providedAppId !== foundKey.boundAppId) {
+      return rejectRequest(
+        403,
+        "App Binding Violation",
+        `تلاش غیرمجاز با اپ جدید «${providedAppId}» روی کلید قفل‌شده به «${foundKey.boundAppId}» مسدود شد (اپ اصلی فعال ماند).`,
+        "app_mismatch",
+        "critical"
+      );
+    }
+    if (lockMode !== "app_only" && foundKey.boundIp && clientIp !== foundKey.boundIp) {
+      return rejectRequest(
+        403,
+        "IP Binding Violation",
+        `تلاش غیرمجاز از IP جدید (${clientIp}) روی کلید «${foundKey.name}» که روی IP ${foundKey.boundIp} قفل شده است، مسدود شد (اپ اصلی فعال ماند).`,
+        "ip_mismatch",
+        "critical"
+      );
+    }
+  }
+
   const hitLog: LogEntry = {
-    id: `api-hit-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+    id: `api-hit-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
     timestamp: new Date().toISOString(),
     method: req.method,
     url: req.url,
     endpoint: req.originalUrl || req.url,
-    ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || "unknown"),
-    status: foundKey ? 200 : 403,
+    ip: clientIp,
+    status: 200,
     responseTime: 0,
-    message: foundKey 
-      ? `درخواست معتبر: ${foundKey.name}` 
-      : (providedKey ? `توکن نامعتبر (${providedKey.substring(0,6)}...)` : "درخواست بدون توکن امنیتی"),
+    message: `درخواست معتبر: ${foundKey.name} (${providedAppId})`,
+    apiKeyName: foundKey.name,
     source: "api-gateway-v1"
   };
-  
+
   storage.logs.unshift(hitLog);
-  if (storage.logs.length > 500) storage.logs.pop();
-  saveStorage(storage);
+  if (storage.logs.length > 100) storage.logs.pop();
 
-  if (!foundKey) {
-    return res.status(403).json({
-      success: false,
-      error: "Authentication Failed",
-      message: "کلید دسترسی (API Key) معتبر یافت نشد. لطفاً از هدر Authorization یا پارامتر apiKey استفاده کنید."
-    });
-  }
-
-  if (foundKey.status !== "active") {
-    return res.status(403).json({
-      success: false,
-      error: "Key Revoked",
-      message: "این کلید API غیرفعال شده است."
-    });
-  }
-
-  // Update statistics for the key
   foundKey.requestCount += 1;
   foundKey.lastUsed = new Date().toISOString();
   saveStorage(storage);
@@ -1771,34 +2429,53 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
   next();
 });
 
-// Dynamic Query Execution Endpoint
+// Dynamic / Approved Query Execution Endpoint
 app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
   const apiKeyInfo = (req as any).apiKeyInfo as ApiKey;
-  
-  if (apiKeyInfo.scope === "reports_only") {
-    return res.status(403).json({
-      success: false,
-      error: "Scope Violation",
-      message: "این کلید API فقط دسترسی به گزارش‌های از پیش تعریف شده دارد، کوئری اختیاری مجاز نیست."
-    });
-  }
+  const { query, queryId } = req.body || {};
 
-  const { query } = req.body;
-  if (!query) {
-    return res.status(400).json({ error: "پارامتر query در بدنه درخواست وجود ندارد" });
-  }
-
-  // Heavy validation on DDL commands to prevent drop tables or bad things if SQL direct is active
-  const bannedKeywords = ["drop", "delete", "truncate", "update", "insert", "alter", "create"];
-  const lowerQuery = query.toLowerCase();
-  for (const word of bannedKeywords) {
-    if (lowerQuery.includes(word)) {
-      return res.status(400).json({
+  let targetQueryText = "";
+  if (queryId && typeof queryId === "string") {
+    const approved = storage.queries.find((q: SayanReportQuery) => q.id === queryId.trim());
+    if (!approved) {
+      return res.status(404).json({
         success: false,
-        error: "Security Violation",
-        message: `عملیات غیراخلاقی یا تغییر دیتابیس مجاز نیست. کلید واژه غیرمجاز: ${word}`
+        error: "Query Not Found",
+        message: `گزارش یا کوئری تاییدشده با شناسه «${queryId}» یافت نشد.`
       });
     }
+    targetQueryText = approved.queryText;
+  } else {
+    if (apiKeyInfo.scope === "reports_only" || apiKeyInfo.scope === "readonly") {
+      return res.status(403).json({
+        success: false,
+        error: "Scope Violation",
+        message: "این کلید فقط مجاز به اجرای کوئری‌های تاییدشده از طریق queryId است؛ ارسال SQL خام مجاز نیست."
+      });
+    }
+    if (!query || typeof query !== "string") {
+      return res.status(400).json({ error: "پارامتر queryId یا query در بدنه درخواست الزامی است." });
+    }
+    targetQueryText = query;
+  }
+
+  const sqlValidation = validateReadOnlySql(targetQueryText);
+  if (!sqlValidation.ok) {
+    recordSecurityAlert({
+      type: "sql_blocked",
+      severity: "critical",
+      ip: normalizeClientIp(req),
+      appId: apiKeyInfo.boundAppId || apiKeyInfo.expectedAppId,
+      keyId: apiKeyInfo.id,
+      keyName: apiKeyInfo.name,
+      endpoint: req.path,
+      message: `تلاش اجرای دستور SQL غیرمجاز با کلید ${apiKeyInfo.name} مسدود شد: ${sqlValidation.error}`
+    });
+    return res.status(400).json({
+      success: false,
+      error: "Security Violation",
+      message: sqlValidation.error
+    });
   }
 
   const start = Date.now();
@@ -1806,7 +2483,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
 
   if (pool && isDbConnected) {
     try {
-      const correction = await autoCorrectSayanQuery(query);
+      const correction = await autoCorrectSayanQuery(targetQueryText);
       const finalQuery = correction.query;
       const result = await pool.request().query(finalQuery);
       const responseTime = Date.now() - start;
@@ -1830,7 +2507,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
         source: "sql-direct",
         responseTime,
         recordCount: result.recordset.length,
-        correctedQuery: finalQuery !== query ? finalQuery : undefined,
+        correctedQuery: finalQuery !== targetQueryText ? finalQuery : undefined,
         data: result.recordset
       });
     } catch (err: any) {
@@ -1840,7 +2517,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
         timestamp: new Date().toISOString(),
         url: req.path,
         method: req.method,
-        ip: req.ip || "127.0.0.1",
+        ip: normalizeClientIp(req),
         status: 500,
         responseTime,
         error: err.message,
@@ -1858,7 +2535,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
     }
   } else {
     // Simulator
-    const results = executeSimulatedQuery(query);
+    const results = executeSimulatedQuery(targetQueryText);
     const responseTime = Math.round(15 + Math.random() * 30);
 
     const newLog: LogEntry = {

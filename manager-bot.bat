@@ -48,8 +48,13 @@ goto MENU
 :UPD
 cls
 echo === UPDATING FROM GITHUB ===
-set /p repourl=Enter Git URL (leave blank for default): 
-node scripts/manager_cli.cjs update "%repourl%"
+set "repourl="
+set /p "repourl=Enter Git URL (leave blank for default: https://github.com/ebaz7/amfer.git): "
+if "%repourl%"=="" (
+  node scripts/manager_cli.cjs update
+) else (
+  node scripts/manager_cli.cjs update "%repourl%"
+)
 if %errorlevel% neq 0 echo [FAILED] Update stopped due to errors above.
 echo.
 pause

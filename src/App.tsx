@@ -36,14 +36,23 @@ import {
   FileJson,
   Wrench,
   GitPullRequest,
-  Bot
+  Bot,
+  ShieldAlert,
+  Unlock,
+  LogOut,
+  KeyRound,
+  Eye,
+  EyeOff
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   SystemStatus, 
   DatabaseConfig, 
   SayanLocalConfig, 
-  ApiKey, 
+  ApiKey,
+  KeyLockMode,
+  SecurityAlert,
+  AdminAuthStatus,
   SayanReportQuery, 
   LogEntry 
 } from "./types.ts";
@@ -54,7 +63,7 @@ export default function App() {
   const [managerSubTab, setManagerSubTab] = useState<"github" | "backup" | "pool" | "restart" | "bat">("github");
 
   // GitHub Management State
-  const [githubRepoUrl, setGithubRepoUrl] = useState("https://github.com/mohammad7375eh/sayan-gateway-management-panel.git");
+  const [githubRepoUrl, setGithubRepoUrl] = useState("https://github.com/ebaz7/amfer.git");
   const [githubStatus, setGithubStatus] = useState<{
     success: boolean;
     repoUrl: string;
@@ -97,13 +106,30 @@ export default function App() {
     useProxy: false
   });
 
+  // Admin Authentication State (session token kept in React memory only)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authPassword, setAuthPassword] = useState<string>("");
+  const [authConfirmPassword, setAuthConfirmPassword] = useState<string>("");
+  const [showAuthPassword, setShowAuthPassword] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
   const [queries, setQueries] = useState<SayanReportQuery[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [securityAlerts, setSecurityAlerts] = useState<SecurityAlert[]>([]);
   
   // UI actions state
   const [newKeyName, setNewKeyName] = useState("");
-  const [newKeyScope, setNewKeyScope] = useState<"all" | "readonly" | "reports_only">("all");
+  const [newKeyAppId, setNewKeyAppId] = useState("");
+  const [newKeyScope, setNewKeyScope] = useState<"all" | "readonly" | "reports_only">("reports_only");
+  const [newKeyLockMode, setNewKeyLockMode] = useState<KeyLockMode>("tofu_ip_app");
+  const [newKeyBoundIp, setNewKeyBoundIp] = useState("");
+  const [newKeyRequireSig, setNewKeyRequireSig] = useState(false);
+  const [keyFormError, setKeyFormError] = useState<string | null>(null);
+  const [revealedSecretId, setRevealedSecretId] = useState<string | null>(null);
   const [queryConsole, setQueryConsole] = useState("SELECT * FROM tblCustomer WHERE CurrentBalance > 100000000;");
   const [queryResult, setQueryResult] = useState<any>(null);
   const [queryLoading, setQueryLoading] = useState(false);
@@ -136,41 +162,43 @@ export default function App() {
   const [editingBiConfig, setEditingBiConfig] = useState<boolean>(false);
   const [tempBiQuery, setTempBiQuery] = useState<string>("");
 
-  const loadBiConfig = async () => {
+  const checkAuthStatus = async () => {
     try {
-      const data = await fetchJson("/api/gateway/biconfig");
-      if (data && typeof data === 'object' && !data.error) {
-        setBiConfigMap(data);
+      const headers: Record<string, string> = {};
+      if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+      const res = await fetch("/api/auth/status", { headers });
+      if (res.ok) {
+        const data: AdminAuthStatus = await res.json();
+        setAuthStatus(data);
+        if (!data.authenticated && authToken) {
+          setAuthToken(null);
+        }
       }
     } catch (e) {
-      console.error(e);
+      console.warn("Failed to check auth status", e);
+    } finally {
+      setAuthLoading(false);
     }
   };
 
-  const saveBiConfig = async () => {
-    try {
-      setBiLoading(true);
-      const res = await fetch("/api/gateway/biconfig", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reportKey: selectedBiReport, query: tempBiQuery })
-      });
-      const data = await res.json();
-      if (data.success) {
-        setBiConfigMap(data.biConfig);
-        setEditingBiConfig(false);
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setBiLoading(false);
+  const authFetch = async (url: string, options: RequestInit = {}, overrideToken?: string): Promise<Response> => {
+    const token = overrideToken ?? authToken;
+    const headers = new Headers(options.headers || {});
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
     }
+    const res = await fetch(url, { ...options, headers });
+    if (res.status === 401) {
+      setAuthToken(null);
+      setAuthStatus((prev) => prev ? { ...prev, authenticated: false } : prev);
+    }
+    return res;
   };
 
   // Helper to fetch JSON safely verifying content type to prevent non-JSON/HTML crashes
-  const fetchJson = async (url: string) => {
+  const fetchJson = async (url: string, overrideToken?: string) => {
     try {
-      const res = await fetch(url);
+      const res = await authFetch(url, {}, overrideToken);
       if (!res.ok) return null;
       const contentType = res.headers.get("content-type");
       if (contentType && contentType.includes("application/json")) {
@@ -183,10 +211,43 @@ export default function App() {
     }
   };
 
-  const fetchDiscovery = async () => {
+  const loadBiConfig = async (overrideToken?: string) => {
+    try {
+      const data = await fetchJson("/api/gateway/biconfig", overrideToken);
+      if (data && typeof data === 'object' && !data.error) {
+        setBiConfigMap(data);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const saveBiConfig = async () => {
+    try {
+      setBiLoading(true);
+      const res = await authFetch("/api/gateway/biconfig", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reportKey: selectedBiReport, query: tempBiQuery })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setBiConfigMap(data.biConfig);
+        setEditingBiConfig(false);
+      } else {
+        setActionNotify({ type: 'error', message: data.error || "خطا در ذخیره کوئری" });
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setBiLoading(false);
+    }
+  };
+
+  const fetchDiscovery = async (overrideToken?: string) => {
     setDiscoveryLoading(true);
     try {
-      const data = await fetchJson("/api/gateway/discover");
+      const data = await fetchJson("/api/gateway/discover", overrideToken);
       if (data) {
         setDiscoveryData(data);
       }
@@ -203,12 +264,13 @@ export default function App() {
   const [newQueryDesc, setNewQueryDesc] = useState("");
   const [newQueryCat, setNewQueryCat] = useState<'فروش' | 'خرید' | 'مشتریان' | 'حسابداری' | 'انبارداری'>("فروش");
 
-  // Fetch all initial data
-  const loadAllData = async () => {
+  // Fetch all initial data (requires valid admin session token)
+  const loadAllData = async (overrideToken?: string) => {
+    if (!(overrideToken ?? authToken)) return;
     setRefreshing(true);
     try {
       // Fetch Status
-      const statusData = await fetchJson("/api/gateway/status");
+      const statusData = await fetchJson("/api/gateway/status", overrideToken);
       let currentDbConnected = false;
       if (statusData) {
         currentDbConnected = statusData.dbConnected;
@@ -227,36 +289,42 @@ export default function App() {
       }
 
       if (currentDbConnected) {
-        await fetchDiscovery();
+        await fetchDiscovery(overrideToken);
       } else {
         setDiscoveryData(null);
       }
 
-      await loadBiConfig();
+      await loadBiConfig(overrideToken);
 
       // Fetch Config
-      const configData = await fetchJson("/api/gateway/config");
+      const configData = await fetchJson("/api/gateway/config", overrideToken);
       if (configData) {
         setDbConfig(configData.dbConfig);
         setLocalConfig(configData.localConfig);
       }
 
       // Fetch Keys
-      const keysData = await fetchJson("/api/gateway/keys");
+      const keysData = await fetchJson("/api/gateway/keys", overrideToken);
       if (keysData) {
         setApiKeys(keysData);
       }
 
       // Fetch Queries
-      const queriesData = await fetchJson("/api/gateway/queries");
+      const queriesData = await fetchJson("/api/gateway/queries", overrideToken);
       if (queriesData) {
         setQueries(queriesData);
       }
 
       // Fetch Logs
-      const logsData = await fetchJson("/api/gateway/logs");
+      const logsData = await fetchJson("/api/gateway/logs", overrideToken);
       if (logsData) {
         setLogs(logsData);
+      }
+
+      // Fetch Security Alerts
+      const alertsData = await fetchJson("/api/gateway/security/alerts", overrideToken);
+      if (Array.isArray(alertsData)) {
+        setSecurityAlerts(alertsData);
       }
 
     } catch (e) {
@@ -266,9 +334,10 @@ export default function App() {
     }
   };
 
-  const fetchGithubStatus = async () => {
+  const fetchGithubStatus = async (overrideToken?: string) => {
+    if (!(overrideToken ?? authToken)) return;
     try {
-      const data = await fetchJson("/api/gateway/github/status");
+      const data = await fetchJson("/api/gateway/github/status", overrideToken);
       if (data) {
         setGithubStatus(data);
         if (data.repoUrl) setGithubRepoUrl(data.repoUrl);
@@ -281,7 +350,7 @@ export default function App() {
   const handleResetPool = async () => {
     setPoolResetting(true);
     try {
-      const res = await fetch("/api/gateway/pool/reset", { method: "POST" });
+      const res = await authFetch("/api/gateway/pool/reset", { method: "POST" });
       const data = await res.json();
       if (data.success) {
         setActionNotify({ type: 'success', message: data.message });
@@ -301,7 +370,7 @@ export default function App() {
     if (!confirm("آیا از ریستارت کامل پروسه و سرویس پل سایان مطمئن هستید؟")) return;
     setRestarting(true);
     try {
-      const res = await fetch("/api/gateway/system/restart", { method: "POST" });
+      const res = await authFetch("/api/gateway/system/restart", { method: "POST" });
       const data = await res.json();
       setActionNotify({ type: 'success', message: data.message || "سرویس در حال بازنشانی است..." });
       setTimeout(() => {
@@ -317,8 +386,33 @@ export default function App() {
     }
   };
 
+  const downloadAuthenticatedFile = async (url: string, filename: string) => {
+    try {
+      const res = await authFetch(url);
+      if (!res.ok) {
+        setActionNotify({ type: 'error', message: "دانلود فایل امکان‌پذیر نشد. لطفاً مجدداً وارد شوید." });
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(objUrl);
+    } catch (e: any) {
+      setActionNotify({ type: 'error', message: e.message || "خطا در دانلود فایل" });
+    }
+  };
+
   const handleExportBackup = () => {
-    window.open("/api/gateway/backup/export", "_blank");
+    downloadAuthenticatedFile("/api/gateway/backup/export", `sayan_gateway_backup_${Date.now()}.json`);
+  };
+
+  const handleDownloadBat = () => {
+    downloadAuthenticatedFile("/api/manager/download-bat", "manager-bot.bat");
   };
 
   const handleImportBackup = async (backupDataObj?: any) => {
@@ -335,7 +429,7 @@ export default function App() {
         payload = JSON.parse(backupJsonText);
       }
 
-      const res = await fetch("/api/gateway/backup/import", {
+      const res = await authFetch("/api/gateway/backup/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ backup: payload })
@@ -360,7 +454,7 @@ export default function App() {
     setGithubLoading(true);
     setGithubLog("در حال برقراری ارتباط با گیت‌هاب و دریافت آخرین تغییرات کدهای نرم‌افزار...");
     try {
-      const res = await fetch("/api/gateway/github/update", {
+      const res = await authFetch("/api/gateway/github/update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repoUrl: githubRepoUrl })
@@ -384,7 +478,7 @@ export default function App() {
     setGithubLoading(true);
     setGithubLog(`در حال اتصال و نصب از مخزن: ${githubRepoUrl}...`);
     try {
-      const res = await fetch("/api/gateway/github/install", {
+      const res = await authFetch("/api/gateway/github/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repoUrl: githubRepoUrl })
@@ -407,7 +501,7 @@ export default function App() {
     if (!confirm("آیا از آن‌اینستال و قطع ارتباط با مخزن گیت‌هاب اطمینان دارید؟")) return;
     setGithubLoading(true);
     try {
-      const res = await fetch("/api/gateway/github/uninstall", { method: "POST" });
+      const res = await authFetch("/api/gateway/github/uninstall", { method: "POST" });
       const data = await res.json();
       setGithubLog(data.message);
       fetchGithubStatus();
@@ -419,19 +513,99 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadAllData();
-    fetchGithubStatus();
-    // Auto refresh status every 15 seconds
-    const interval = setInterval(loadAllData, 15000);
-    return () => clearInterval(interval);
+    checkAuthStatus();
   }, []);
+
+  useEffect(() => {
+    if (!authToken) return;
+    loadAllData(authToken);
+    fetchGithubStatus(authToken);
+    // Auto refresh status every 15 seconds while authenticated
+    const interval = setInterval(() => loadAllData(authToken), 15000);
+    return () => clearInterval(interval);
+  }, [authToken]);
+
+  const handleAuthSetupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (authPassword.length < 8) {
+      setAuthError("رمز عبور مدیر باید حداقل ۸ کاراکتر باشد.");
+      return;
+    }
+    if (authPassword !== authConfirmPassword) {
+      setAuthError("تکرار رمز عبور مطابقت ندارد.");
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const res = await fetch("/api/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: authPassword })
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.token) {
+        setAuthToken(data.token);
+        setAuthStatus({ needsSetup: false, authenticated: true, envPasscodeActive: false, lockedUntil: null });
+        setAuthPassword("");
+        setAuthConfirmPassword("");
+      } else {
+        setAuthError(data.error || "ثبت رمز عبور با خطا مواجه شد.");
+      }
+    } catch {
+      setAuthError("امکان برقراری ارتباط با سرور وجود ندارد.");
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleAuthLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthSubmitting(true);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: authPassword })
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.token) {
+        setAuthToken(data.token);
+        setAuthStatus((prev) => ({
+          needsSetup: false,
+          authenticated: true,
+          envPasscodeActive: prev?.envPasscodeActive || false,
+          lockedUntil: null
+        }));
+        setAuthPassword("");
+      } else {
+        setAuthError(data.error || "رمز عبور اشتباه است.");
+        if (data.lockedUntil) {
+          setAuthStatus((prev) => prev ? { ...prev, lockedUntil: data.lockedUntil } : prev);
+        }
+      }
+    } catch {
+      setAuthError("امکان برقراری ارتباط با سرور وجود ندارد.");
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await authFetch("/api/auth/logout", { method: "POST" });
+    } catch {}
+    setAuthToken(null);
+    setAuthStatus((prev) => prev ? { ...prev, authenticated: false } : prev);
+  };
 
   const handleSaveConfigs = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaveStatus("saving");
     setSaveErrorMessage(null);
     try {
-      const res = await fetch("/api/gateway/config", {
+      const res = await authFetch("/api/gateway/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ dbConfig, localConfig })
@@ -456,19 +630,47 @@ export default function App() {
 
   const handleCreateApiKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newKeyName.trim()) return;
+    setKeyFormError(null);
+    if (!newKeyName.trim()) {
+      setKeyFormError("نام کلاینت الزامی است.");
+      return;
+    }
+    if (!newKeyAppId.trim()) {
+      setKeyFormError("شناسه اختصاصی اپ (App ID) الزامی است.");
+      return;
+    }
+    if (newKeyLockMode === "strict_prebound" && !newKeyBoundIp.trim()) {
+      setKeyFormError("در حالت قفل دستی، وارد کردن IP مجاز الزامی است.");
+      return;
+    }
 
     try {
-      const res = await fetch("/api/gateway/keys", {
+      const res = await authFetch("/api/gateway/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName, scope: newKeyScope })
+        body: JSON.stringify({
+          name: newKeyName.trim(),
+          scope: newKeyScope,
+          expectedAppId: newKeyAppId.trim(),
+          lockMode: newKeyLockMode,
+          boundIp: newKeyLockMode === "strict_prebound" ? newKeyBoundIp.trim() : undefined,
+          requireSignature: newKeyRequireSig
+        })
       });
+      const data = await res.json();
       if (res.ok) {
         setNewKeyName("");
+        setNewKeyAppId("");
+        setNewKeyBoundIp("");
+        setNewKeyRequireSig(false);
+        setActionNotify({ type: "success", message: `کلید اختصاصی برای اپ «${data.expectedAppId}» صادر شد.` });
+        setTimeout(() => setActionNotify(null), 4000);
         loadAllData();
+      } else {
+        setKeyFormError(data.error || "خطا در صدور کلید دسترسی");
       }
     } catch (e) {
+      setKeyFormError("خطا در ارتباط با سرور");
       console.error(e);
     }
   };
@@ -476,7 +678,7 @@ export default function App() {
   const handleDeleteApiKey = async (id: string) => {
     if (!confirm("آیا از حذف این کلید دسترسی مطمئن هستید؟ تراکنش‌های با این کلید متوقف خواهند شد.")) return;
     try {
-      const res = await fetch(`/api/gateway/keys/${id}`, { method: "DELETE" });
+      const res = await authFetch(`/api/gateway/keys/${id}`, { method: "DELETE" });
       if (res.ok) {
         loadAllData();
       }
@@ -487,9 +689,51 @@ export default function App() {
 
   const handleToggleApiKey = async (id: string) => {
     try {
-      const res = await fetch(`/api/gateway/keys/${id}/toggle`, { method: "PUT" });
+      const res = await authFetch(`/api/gateway/keys/${id}/toggle`, { method: "PUT" });
       if (res.ok) {
         loadAllData();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleUnlockApiKey = async (id: string) => {
+    if (!confirm("آیا قفل IP و اپ این کلید باز شود تا در اولین اتصال بعدی دوباره روی IP/اپ جدید قفل شود؟")) return;
+    try {
+      const res = await authFetch(`/api/gateway/keys/${id}/unlock`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok) {
+        setActionNotify({ type: "success", message: data.message });
+        setTimeout(() => setActionNotify(null), 5000);
+        loadAllData();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleRotateApiKey = async (id: string) => {
+    if (!confirm("آیا کلید جدید جایگزین شود؟ کلید قبلی فوراً از کار می‌افتد و در اولین اتصال بعدی دوباره قفل می‌شود.")) return;
+    try {
+      const res = await authFetch(`/api/gateway/keys/${id}/rotate`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok) {
+        setActionNotify({ type: "success", message: data.message });
+        setTimeout(() => setActionNotify(null), 5000);
+        loadAllData();
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleClearSecurityAlerts = async () => {
+    if (!confirm("آیا مایل به پاکسازی تاریخچه هشدارهای امنیتی هستید؟")) return;
+    try {
+      const res = await authFetch("/api/gateway/security/alerts/clear", { method: "POST" });
+      if (res.ok) {
+        setSecurityAlerts([]);
       }
     } catch (e) {
       console.error(e);
@@ -501,7 +745,7 @@ export default function App() {
     if (!newQueryName || !newQueryText) return;
 
     try {
-      const res = await fetch("/api/gateway/queries", {
+      const res = await authFetch("/api/gateway/queries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -516,6 +760,9 @@ export default function App() {
         setNewQueryText("");
         setNewQueryDesc("");
         loadAllData();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionNotify({ type: "error", message: err.error || "خطا در ثبت کوئری" });
       }
     } catch (e) {
       console.error(e);
@@ -525,7 +772,7 @@ export default function App() {
   const handleDeleteQuery = async (id: string) => {
     if (!confirm("آیا از حذف این گزارش مطمئن هستید؟")) return;
     try {
-      const res = await fetch(`/api/gateway/queries/${id}`, { method: "DELETE" });
+      const res = await authFetch(`/api/gateway/queries/${id}`, { method: "DELETE" });
       if (res.ok) {
         loadAllData();
       }
@@ -537,7 +784,7 @@ export default function App() {
   const clearGatewayLogs = async () => {
     if (!confirm("آیا مایل به پاک کردن کامل لاگ تراکنش‌ها هستید؟")) return;
     try {
-      const res = await fetch("/api/gateway/logs/clear", { method: "POST" });
+      const res = await authFetch("/api/gateway/logs/clear", { method: "POST" });
       if (res.ok) {
         loadAllData();
       }
@@ -551,7 +798,7 @@ export default function App() {
     setQueryLoading(true);
     setQueryResult(null);
     try {
-      const res = await fetch("/api/gateway/query/test", {
+      const res = await authFetch("/api/gateway/query/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ queryText: queryConsole, forceRealConnection: forceReal })
@@ -572,7 +819,7 @@ export default function App() {
 
     try {
       // Connects to the specific, production resource-focused route representing the actual enterprise report
-      const res = await fetch(`/api/gateway/reports/${reportKey}`, {
+      const res = await authFetch(`/api/gateway/reports/${reportKey}`, {
         method: "GET",
         headers: { "Content-Type": "application/json" }
       });
@@ -595,6 +842,117 @@ export default function App() {
       setTimeout(() => setCopiedCode(null), 2500);
     }
   };
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#09090b] text-[#e4e4e7] flex items-center justify-center" dir="rtl">
+        <div className="flex items-center gap-3 text-xs text-[#a1a1aa]">
+          <RefreshCw className="w-4 h-4 animate-spin text-blue-500" />
+          <span>در حال بررسی وضعیت امنیتی پنل...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus?.needsSetup || !authToken || !authStatus?.authenticated) {
+    const isSetup = Boolean(authStatus?.needsSetup);
+    return (
+      <div className="min-h-screen bg-[#09090b] text-[#e4e4e7] flex items-center justify-center p-4" dir="rtl">
+        <div className="w-full max-w-md bg-[#18181b] border border-[#27272a] rounded-xl p-6 space-y-5 shadow-lg">
+          <div className="flex items-center gap-3 border-b border-[#27272a] pb-4">
+            <div className="w-10 h-10 rounded-lg bg-blue-600/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
+              {isSetup ? <KeyRound className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+            </div>
+            <div>
+              <h1 className="text-sm font-bold text-white">
+                {isSetup ? "تنظیم رمز عبور مدیر درگاه سایان" : "ورود امن به پنل مدیریت سایان"}
+              </h1>
+              <p className="text-[11px] text-[#a1a1aa] mt-0.5">
+                {isSetup
+                  ? "برای محافظت از تنظیمات دیتابیس و کلیدهای API، یک رمز عبور قوی تعیین کنید."
+                  : "برای دسترسی به تنظیمات دیتابیس، کلیدها و هشدارهای امنیتی وارد شوید."}
+              </p>
+            </div>
+          </div>
+
+          {authStatus?.lockedUntil && authStatus.lockedUntil > Date.now() && (
+            <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[11px] leading-relaxed">
+              به دلیل تلاش‌های ناموفق متوالی، ورود از این IP تا ساعت{" "}
+              <span className="font-mono tabular-nums font-bold">
+                {new Date(authStatus.lockedUntil).toLocaleTimeString("fa-IR")}
+              </span>{" "}
+              مسدود شده است.
+            </div>
+          )}
+
+          {authError && (
+            <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[11px] flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <form onSubmit={isSetup ? handleAuthSetupSubmit : handleAuthLoginSubmit} className="space-y-4 text-xs">
+            <div className="space-y-1.5">
+              <label className="block text-[11px] text-[#a1a1aa] font-medium">
+                {isSetup ? "رمز عبور مدیر (حداقل ۸ کاراکتر):" : "رمز عبور مدیر:"}
+              </label>
+              <div className="relative">
+                <input
+                  type={showAuthPassword ? "text" : "password"}
+                  required
+                  minLength={isSetup ? 8 : 1}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-3 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-left pl-9"
+                  dir="ltr"
+                  autoFocus
+                  placeholder="••••••••"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAuthPassword(!showAuthPassword)}
+                  className="absolute left-2.5 top-2.5 text-[#71717a] hover:text-white cursor-pointer"
+                  aria-label="نمایش یا مخفی‌سازی رمز"
+                >
+                  {showAuthPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            {isSetup && (
+              <div className="space-y-1.5">
+                <label className="block text-[11px] text-[#a1a1aa] font-medium">تکرار رمز عبور مدیر:</label>
+                <input
+                  type={showAuthPassword ? "text" : "password"}
+                  required
+                  minLength={8}
+                  value={authConfirmPassword}
+                  onChange={(e) => setAuthConfirmPassword(e.target.value)}
+                  className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-3 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500 text-left"
+                  dir="ltr"
+                  placeholder="••••••••"
+                />
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg transition cursor-pointer flex items-center justify-center gap-2"
+            >
+              {authSubmitting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Shield className="w-4 h-4" />}
+              <span>{isSetup ? "ثبت رمز عبور و ورود به پنل" : "ورود به پنل مدیریت"}</span>
+            </button>
+          </form>
+
+          <div className="pt-2 border-t border-[#27272a] text-[10.5px] text-[#71717a] leading-relaxed">
+            نشست مدیریتی فقط در حافظه موقت مرورگر نگهداری می‌شود و با بستن صفحه یا زدن دکمه قفل، دسترسی بسته خواهد شد.
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#09090b] text-[#e4e4e7] font-sans antialiased selection:bg-blue-600 selection:text-white pb-12" style={{ fontFamily: "'Segoe UI', Tahoma, Geneva, Verdana, sans-serif" }} dir="rtl">
@@ -675,6 +1033,15 @@ export default function App() {
               <span>پراکسی: فعال</span>
               <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
             </div>
+
+            <button
+              onClick={handleLogout}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-[#27272a] hover:bg-rose-500/15 text-[#e4e4e7] hover:text-rose-300 border border-[#3f3f46] hover:border-rose-500/30 rounded text-xs transition duration-150 font-medium cursor-pointer"
+              title="قفل کردن پنل و خروج از نشست مدیریتی"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>قفل / خروج</span>
+            </button>
           </div>
         </header>
 
@@ -970,7 +1337,7 @@ export default function App() {
                         type="text"
                         value={githubRepoUrl}
                         onChange={(e) => setGithubRepoUrl(e.target.value)}
-                        placeholder="https://github.com/mohammad7375eh/sayan-gateway-management-panel.git"
+                        placeholder="https://github.com/ebaz7/amfer.git"
                         className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
                       />
 
@@ -1224,14 +1591,14 @@ export default function App() {
                           Located at project root. Supports Run as Administrator and full English interactive CLI menu.
                         </p>
                       </div>
-                      <a
-                        href="/api/manager/download-bat"
-                        download="manager-bot.bat"
+                      <button
+                        type="button"
+                        onClick={handleDownloadBat}
                         className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold text-xs flex items-center gap-2 transition cursor-pointer shrink-0 shadow-md"
                       >
                         <Download className="w-4 h-4" />
                         <span>Download manager-bot.bat</span>
-                      </a>
+                      </button>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1447,13 +1814,13 @@ Working Directory: C:\\sayan-gateway-management-panel
                       <div className="p-3 bg-[#09090b] rounded-lg border border-[#27272a] text-[11px] text-[#a1a1aa] leading-relaxed space-y-2">
                         <div className="font-bold text-[#e4e4e7] flex items-center gap-1">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          ویژگی‌های سیستم امنیتی:
+                          لایه‌های محافظتی فعال:
                         </div>
                         <ul className="list-disc leading-relaxed list-inside space-y-1 text-[#71717a]">
-                          <li>مجوز دسترسی توکن Bearer</li>
-                          <li>موتور محافظ ضد SQL Injection جهت کوئری‌ها</li>
-                          <li>جداسازی منطقی محدوده‌های دسترسی کلیدها (Scope)</li>
-                          <li>لاگ‌گیری خودکار از آی‌پی‌ها و زمان پاسخ</li>
+                          <li>قفل خودکار کلید روی اولین IP و شناسه اپ (TOFU)</li>
+                          <li>مسدودسازی درخواست از IP یا اپ جدید بدون قطع اپ اصلی</li>
+                          <li>احراز هویت مدیر برای پنل و عملیات حساس سرور</li>
+                          <li>محدودیت به گزارش‌های تاییدشده و محافظت ضد دستورات مخرب SQL</li>
                         </ul>
                       </div>
 
@@ -1463,6 +1830,65 @@ Working Directory: C:\\sayan-gateway-management-panel
                       >
                         مدیریت کلیدهای API و کدهای آماده
                       </button>
+                    </div>
+
+                    {/* Full-width Row: Intrusion & Security Alerts */}
+                    <div className="lg:col-span-3 bg-[#18181b] rounded-xl border border-[#27272a] p-4 space-y-3">
+                      <div className="flex items-center justify-between border-b border-[#27272a] pb-2.5">
+                        <div className="flex items-center gap-2">
+                          <ShieldAlert className={`w-4 h-4 ${securityAlerts.length > 0 ? "text-rose-400" : "text-emerald-400"}`} />
+                          <h3 className="font-semibold text-white text-xs">هشدارهای امنیتی و تلاش‌های مسدودشده (Intrusion Log)</h3>
+                          <span className="text-[11px] font-mono tabular-nums text-[#a1a1aa]">({securityAlerts.length})</span>
+                        </div>
+                        {securityAlerts.length > 0 && (
+                          <button
+                            onClick={handleClearSecurityAlerts}
+                            className="text-[11px] text-rose-400 hover:text-rose-300 transition-colors flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            پاکسازی هشدارها
+                          </button>
+                        )}
+                      </div>
+
+                      {securityAlerts.length === 0 ? (
+                        <div className="text-center py-6 text-[#71717a] bg-[#09090b] rounded-lg border border-[#27272a]">
+                          <Shield className="w-5 h-5 text-emerald-500/60 mx-auto mb-1.5" />
+                          <span className="text-xs font-medium text-[#a1a1aa] block">هیچ تلاش نفوذ یا تغییر IP غیرمجازی ثبت نشده است.</span>
+                        </div>
+                      ) : (
+                        <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                          {securityAlerts.slice(0, 25).map((alert) => {
+                            const matchedKey = alert.keyId ? apiKeys.find((k) => k.id === alert.keyId) : undefined;
+                            return (
+                              <div key={alert.id} className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono">
+                                    <span className={`font-bold uppercase ${
+                                      alert.severity === "critical" ? "text-rose-400" : alert.severity === "high" ? "text-amber-400" : "text-blue-400"
+                                    }`}>
+                                      {alert.severity}
+                                    </span>
+                                    <span className="text-[#71717a] tabular-nums">{new Date(alert.timestamp).toLocaleString("fa-IR")}</span>
+                                    <span className="text-[#a1a1aa] tabular-nums" dir="ltr">IP: {alert.ip}</span>
+                                    {alert.appId && <span className="text-blue-300" dir="ltr">App: {alert.appId}</span>}
+                                    {alert.keyName && <span className="text-[#e4e4e7]">کلید: {alert.keyName}</span>}
+                                  </div>
+                                  <p className="text-[11px] text-[#e4e4e7] leading-relaxed">{alert.message}</p>
+                                </div>
+                                {matchedKey && matchedKey.status === "active" && (
+                                  <button
+                                    onClick={() => handleToggleApiKey(matchedKey.id)}
+                                    className="px-2.5 py-1 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 rounded text-[10px] font-medium shrink-0 cursor-pointer"
+                                  >
+                                    لغو دسترسی کلید
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
                     {/* Full-width Row: Prebuilt Reports List */}
@@ -2488,9 +2914,51 @@ Working Directory: C:\\sayan-gateway-management-panel
                           value={newKeyName}
                           onChange={(e) => setNewKeyName(e.target.value)}
                           className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                          placeholder="مانند: وب‌سایت فروشگاه دیجی کالا"
+                          placeholder="مانند: اپلیکیشن حسابداری فروش"
                         />
                       </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-[#a1a1aa] font-medium">شناسه اختصاصی اپ (App ID - الزامی):</label>
+                        <input
+                          type="text"
+                          required
+                          value={newKeyAppId}
+                          onChange={(e) => setNewKeyAppId(e.target.value)}
+                          className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] font-mono outline-none focus:border-blue-500 text-left"
+                          dir="ltr"
+                          placeholder="e.g. mobile-pos-v2"
+                        />
+                        <p className="text-[10px] text-[#71717a]">هر کلید فقط برای همین App ID معتبر است و با هدر X-App-Id تطبیق داده می‌شود.</p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-[#a1a1aa] font-medium">حالت قفل اولین استفاده (First-Use Lock):</label>
+                        <select
+                          value={newKeyLockMode}
+                          onChange={(e) => setNewKeyLockMode(e.target.value as KeyLockMode)}
+                          className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] outline-none focus:border-blue-500 transition-colors"
+                        >
+                          <option value="tofu_ip_app">قفل خودکار روی اولین IP و شناسه اپ (پیشنهادی TOFU)</option>
+                          <option value="app_only">قفل روی شناسه اپ (بدون محدودیت IP برای سرورهای ابری)</option>
+                          <option value="strict_prebound">قفل دستی از ابتدا روی IP مشخص</option>
+                        </select>
+                      </div>
+
+                      {newKeyLockMode === "strict_prebound" && (
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-[#a1a1aa] font-medium">IP مجاز سرور متصل‌شونده:</label>
+                          <input
+                            type="text"
+                            required
+                            value={newKeyBoundIp}
+                            onChange={(e) => setNewKeyBoundIp(e.target.value)}
+                            className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] font-mono outline-none focus:border-blue-500 text-left"
+                            dir="ltr"
+                            placeholder="192.168.1.50"
+                          />
+                        </div>
+                      )}
 
                       <div className="space-y-1">
                         <label className="text-[11px] text-[#a1a1aa] font-medium">سطح امنیتی دسترسی (Scope):</label>
@@ -2499,17 +2967,33 @@ Working Directory: C:\\sayan-gateway-management-panel
                           onChange={(e: any) => setNewKeyScope(e.target.value)}
                           className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] outline-none focus:border-blue-500 transition-colors"
                         >
-                          <option value="all">دسترسی کامل (اجرای SQL سفارشی و گزارشات)</option>
-                          <option value="readonly">فقط خواندنی عمومی (مشتریان، فاکتورها، کالاها)</option>
-                          <option value="reports_only">محدود شده به گزارشات از پیش تعیین شده</option>
+                          <option value="reports_only">محدود به گزارش‌های تاییدشده (queryId - ایمن‌ترین)</option>
+                          <option value="readonly">فقط خواندنی عمومی (مشتریان، فاکتورها، کالاها، queryId)</option>
+                          <option value="all">خواندنی کامل + کوئری SELECT با فیلتر امنیتی</option>
                         </select>
                       </div>
+
+                      <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#a1a1aa] pt-1">
+                        <input
+                          type="checkbox"
+                          checked={newKeyRequireSig}
+                          onChange={(e) => setNewKeyRequireSig(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded bg-[#09090b] border-[#27272a] text-blue-600 cursor-pointer"
+                        />
+                        <span>الزام امضای HMAC-SHA256 زمان‌دار (ضد سرقت توکن)</span>
+                      </label>
+
+                      {keyFormError && (
+                        <div className="p-2 rounded bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[11px]">
+                          {keyFormError}
+                        </div>
+                      )}
 
                       <button
                         type="submit"
                         className="w-full py-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-bold text-xs rounded shadow transition-colors cursor-pointer"
                       >
-                        صدور و ایجاد توکن
+                        صدور و ایجاد کلید اختصاصی
                       </button>
                     </form>
                   </div>
@@ -2517,62 +3001,128 @@ Working Directory: C:\\sayan-gateway-management-panel
                   {/* Right Column: Manage Keys and Docs */}
                   <div className="lg:col-span-2 bg-[#18181b] border border-[#27272a] rounded-xl p-4 space-y-4">
                     <div className="space-y-3">
-                      <h3 className="font-semibold text-white text-xs">کلیدهای دسترسی پیشین صادر شده</h3>
+                      <h3 className="font-semibold text-white text-xs">کلیدهای دسترسی صادرشده و وضعیت قفل TOFU</h3>
                       
                       {apiKeys.length === 0 ? (
                         <div className="text-center py-6 text-[#71717a] bg-[#09090b] rounded-lg border border-[#27272a] text-xs">
                           کلید دسترسی فعال وجود ندارد. از باکس سمت راست یک کلید صادر کنید.
                         </div>
                       ) : (
-                        <div className="space-y-2">
-                          {apiKeys.map((k) => (
-                            <div key={k.id} className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 hover:bg-[#1c1c1f]/50 transition-colors">
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-bold text-white text-xs">{k.name}</span>
-                                  {k.status === 'active' ? (
-                                    <span className="px-1.5 py-0.2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded text-[9px] font-bold">فعال</span>
-                                  ) : (
-                                    <span className="px-1.5 py-0.2 bg-rose-500/10 text-rose-400 border border-rose-500/20 rounded text-[9px] font-bold">لغو امتیاز شده</span>
-                                  )}
-                                  <span className="px-1.5 py-0.2 bg-[#27272a] text-[#a1a1aa] rounded text-[9px] font-mono">Scope: {k.scope}</span>
+                        <div className="space-y-2.5">
+                          {apiKeys.map((k) => {
+                            const isLocked = Boolean(k.boundAppId || k.boundIp);
+                            return (
+                              <div key={k.id} className="p-3.5 bg-[#09090b] border border-[#27272a] rounded-lg space-y-2.5 hover:bg-[#1c1c1f]/50 transition-colors">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-bold text-white text-xs">{k.name}</span>
+                                    <span className={`text-[10px] font-semibold ${k.status === 'active' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                      {k.status === 'active' ? '● فعال' : '● غیرفعال'}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-[#a1a1aa]">Scope: {k.scope}</span>
+                                    {k.expectedAppId && (
+                                      <span className="text-[10px] font-mono text-blue-400" dir="ltr">App: {k.expectedAppId}</span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    {isLocked && (
+                                      <button
+                                        onClick={() => handleUnlockApiKey(k.id)}
+                                        className="px-2 py-1 rounded text-[10px] font-medium bg-blue-500/10 text-blue-300 border border-blue-500/20 hover:bg-blue-500/20 flex items-center gap-1 cursor-pointer"
+                                        title="باز کردن قفل برای انتقال به IP یا سرور جدید"
+                                      >
+                                        <Unlock className="w-3 h-3" />
+                                        <span>باز کردن قفل</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      onClick={() => handleRotateApiKey(k.id)}
+                                      className="px-2 py-1 rounded text-[10px] font-medium bg-[#18181b] text-[#e4e4e7] border border-[#27272a] hover:border-[#3f3f46] flex items-center gap-1 cursor-pointer"
+                                      title="چرخش کلید و تولید کلید جدید"
+                                    >
+                                      <RefreshCw className="w-3 h-3" />
+                                      <span>چرخش کلید</span>
+                                    </button>
+                                    <button
+                                      onClick={() => handleToggleApiKey(k.id)}
+                                      className={`px-2 py-1 rounded text-[10px] font-medium transition-colors border cursor-pointer ${
+                                        k.status === 'active'
+                                          ? 'bg-amber-500/10 text-amber-400 border-amber-500/20 hover:bg-amber-500/20'
+                                          : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20 hover:bg-emerald-500/20'
+                                      }`}
+                                    >
+                                      {k.status === 'active' ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
+                                    </button>
+                                    <button
+                                      onClick={() => handleDeleteApiKey(k.id)}
+                                      className="p-1.5 bg-[#18181b] hover:bg-rose-950/30 text-[#71717a] hover:text-rose-400 border border-[#27272a] hover:border-rose-900/40 rounded transition-colors cursor-pointer"
+                                      title="حذف دائمی"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
                                 </div>
-                                <div className="flex items-center gap-1.5">
-                                  <code className="text-xs font-mono text-blue-400 select-all bg-[#18181b] px-1.5 py-0.5 rounded border border-[#27272a]">{k.key}</code>
+
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <code className="text-[11px] font-mono text-blue-400 select-all bg-[#18181b] px-2 py-0.5 rounded border border-[#27272a] break-all" dir="ltr">{k.key}</code>
                                   <button
                                     onClick={() => copyToClipboard(k.key, 'key')}
                                     className="text-[#71717a] hover:text-[#e4e4e7] transition-colors cursor-pointer"
                                     title="کپی کردن توکن کلید"
                                   >
-                                    {copiedKey === k.key ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                    {copiedKey === k.key ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                                   </button>
                                 </div>
-                                <div className="text-[10px] text-[#71717a]">
-                                  صادر شده در {new Date(k.createdAt).toLocaleDateString("fa-IR")} | دفعات فراخوانی: <strong className="text-[#a1a1aa] font-mono">{k.requestCount} بار</strong>
+
+                                {k.requireSignature && k.appSecret && (
+                                  <div className="flex items-center gap-2 flex-wrap text-[10.5px] bg-[#18181b] px-2.5 py-1.5 rounded border border-[#27272a]">
+                                    <span className="text-[#a1a1aa] font-medium">App Secret (HMAC):</span>
+                                    <code className="font-mono text-amber-300" dir="ltr">
+                                      {revealedSecretId === k.id ? k.appSecret : "••••••••••••••••••••••••••••••••"}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRevealedSecretId(revealedSecretId === k.id ? null : k.id)}
+                                      className="text-[#a1a1aa] hover:text-white cursor-pointer"
+                                      title="نمایش / مخفی"
+                                    >
+                                      {revealedSecretId === k.id ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyToClipboard(k.appSecret || "", 'key')}
+                                      className="text-[#a1a1aa] hover:text-white cursor-pointer"
+                                      title="کپی App Secret"
+                                    >
+                                      <Copy className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#71717a] pt-1 border-t border-[#27272a]/70">
+                                  <div className="flex items-center gap-3 flex-wrap">
+                                    <span>
+                                      قفل امنیتی:{" "}
+                                      {isLocked ? (
+                                        <span className="text-emerald-400 font-mono tabular-nums" dir="ltr">
+                                          قفل‌شده روی {k.boundIp ? `IP ${k.boundIp}` : "بدون محدودیت IP"} ({k.boundAppId || k.expectedAppId})
+                                        </span>
+                                      ) : (
+                                        <span className="text-amber-300">منتظر اولین اتصال برای قفل خودکار</span>
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-3 font-mono tabular-nums">
+                                    <span>موفق: <strong className="text-[#a1a1aa]">{k.requestCount}</strong></span>
+                                    {(k.blockedAttempts || 0) > 0 && (
+                                      <span className="text-rose-400">مسدودشده: <strong>{k.blockedAttempts}</strong></span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
-
-                              <div className="flex items-center gap-1.5 self-end sm:self-center">
-                                <button
-                                  onClick={() => handleToggleApiKey(k.id)}
-                                  className={`px-2.5 py-1 rounded text-[10px] font-semibold transition-colors border cursor-pointer ${
-                                    k.status === 'active'
-                                      ? 'bg-amber-500/10 text-amber-500 border-amber-500/15 hover:bg-amber-500/20'
-                                      : 'bg-emerald-500/10 text-emerald-500 border-emerald-500/15 hover:bg-emerald-500/20'
-                                  }`}
-                                >
-                                  {k.status === 'active' ? 'غیرفعال‌سازی موقت' : 'فعال‌سازی مجدد'}
-                                </button>
-                                <button
-                                  onClick={() => handleDeleteApiKey(k.id)}
-                                  className="p-1.5 bg-[#27272a] hover:bg-rose-950/20 text-[#71717a] hover:text-rose-400 border border-[#27272a] hover:border-rose-900/40 rounded transition-colors cursor-pointer"
-                                  title="حذف دائمی"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -2581,18 +3131,19 @@ Working Directory: C:\\sayan-gateway-management-panel
                     <div className="pt-4 border-t border-[#27272a] space-y-3">
                       <h3 className="font-semibold text-white text-xs flex items-center gap-2">
                         <Code className="w-4 h-4 text-blue-400" />
-                        نحوه اتصال و ارسال درخواست‌ها از سایر برنامه‌ها (مستندات API)
+                        نحوه اتصال ایمن اپلیکیشن اختصاصی (همراه با X-App-Id)
                       </h3>
 
                       <div className="space-y-3">
-                        <span className="text-[11px] text-[#a1a1aa]">برای خواندن گزارشات تستی فاکتورها، ریکوئست را با هدر Authorization به این آدرس بفرستید:</span>
+                        <span className="text-[11px] text-[#a1a1aa]">ارسال هدرهای <code className="text-white font-mono">Authorization</code> و <code className="text-blue-300 font-mono">X-App-Id</code> در تمام درخواست‌ها الزامی است. پس از اولین درخواست، کلید روی IP و App ID اپ قفل می‌شود:</span>
                         
                         <div className="bg-[#09090b] p-3 rounded-lg font-mono text-xs border border-[#27272a] space-y-2 text-left" dir="ltr">
                           <div className="flex items-center justify-between border-b border-[#27272a] pb-1.5">
                             <span className="text-[#71717a] font-bold uppercase text-[9px]">CURL Request</span>
                             <button
-                              onClick={() => copyToClipboard(`curl -X GET "http://localhost:3000/api/external/v1/invoices" \\
-  -H "Authorization: Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}"`, 'code')}
+                              onClick={() => copyToClipboard(`curl -X GET "${window.location.origin}/api/external/v1/invoices" \\
+  -H "Authorization: Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}" \\
+  -H "X-App-Id: ${apiKeys[0]?.expectedAppId || 'your-app-id'}"`, 'code')}
                               className="text-[#a1a1aa] hover:text-[#e4e4e7] flex items-center gap-1 text-[9px] bg-[#18181b] px-2 py-0.5 rounded border border-[#27272a] cursor-pointer"
                             >
                               {copiedCode?.includes("curl") ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -2600,22 +3151,23 @@ Working Directory: C:\\sayan-gateway-management-panel
                             </button>
                           </div>
                           <code className="text-emerald-400 block whitespace-pre-wrap leading-relaxed text-[11px]">
-                            {`curl -X GET "http://localhost:3000/api/external/v1/invoices" \\\n  -H "Authorization: Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}"`}
+                            {`curl -X GET "${window.location.origin}/api/external/v1/invoices" \\\n  -H "Authorization: Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}" \\\n  -H "X-App-Id: ${apiKeys[0]?.expectedAppId || 'your-app-id'}"`}
                           </code>
                         </div>
 
                         <div className="bg-[#09090b] p-3 rounded-lg font-mono text-xs border border-[#27272a] space-y-2 text-left" dir="ltr">
                           <div className="flex items-center justify-between border-b border-[#27272a] pb-1.5">
-                            <span className="text-[#71717a] font-bold uppercase text-[9px]">Node.js Fetch</span>
+                            <span className="text-[#71717a] font-bold uppercase text-[9px]">Node.js Fetch (Approved Report ID)</span>
                             <button
-                              onClick={() => copyToClipboard(`fetch("http://localhost:3000/api/external/v1/query", {
+                              onClick={() => copyToClipboard(`fetch("${window.location.origin}/api/external/v1/query", {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
-    "Authorization": "Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}"
+    "Authorization": "Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}",
+    "X-App-Id": "${apiKeys[0]?.expectedAppId || 'your-app-id'}"
   },
   body: JSON.stringify({
-    query: "SELECT TOP 10 GoodsName, SalePrice FROM tblGoods"
+    queryId: "q-warehouse-stock"
   })
 })
 .then(res => res.json())
@@ -2627,14 +3179,15 @@ Working Directory: C:\\sayan-gateway-management-panel
                             </button>
                           </div>
                           <code className="text-[#a1a1aa] block whitespace-pre-wrap leading-relaxed text-[10.5px]">
-                            {`fetch("http://localhost:3000/api/external/v1/query", {
+                            {`fetch("${window.location.origin}/api/external/v1/query", {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
-    "Authorization": "Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}"
+    "Authorization": "Bearer ${apiKeys[0]?.key || 's_gate_live_YOUR_KEY'}",
+    "X-App-Id": "${apiKeys[0]?.expectedAppId || 'your-app-id'}"
   },
   body: JSON.stringify({
-    query: "SELECT TOP 10 GoodsName, SalePrice FROM tblGoods"
+    queryId: "q-warehouse-stock"
   })
 })
 .then(res => res.json())
@@ -2681,6 +3234,9 @@ Working Directory: C:\\sayan-gateway-management-panel
                         <Database className="w-4 h-4" />
                         اتصال به سرور پایگاه داده Microsoft SQL Server عمومی/داخلی
                       </h3>
+                      <div className="p-3 bg-[#09090b] border border-amber-500/20 rounded-lg text-[11px] text-[#a1a1aa] leading-relaxed">
+                        <strong className="text-amber-300">توصیه امنیتی حیاتی:</strong> برای محافظت از داده‌های حسابداری در لایه SQL Server، به‌جای کاربر <code className="text-white font-mono">sa</code> یک کاربر با دسترسی فقط‌خواندنی (<code className="text-emerald-400 font-mono">db_datareader</code>) بسازید تا هیچ درخواستی حتی روی دیتابیس امکان تغییر یا حذف رکورد نداشته باشد.
+                      </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div className="space-y-1">
@@ -3115,20 +3671,22 @@ Working Directory: C:\\sayan-gateway-management-panel
                           <span>احراز هویت (Authentication)</span>
                         </h3>
                         <p className="text-xs text-[#a1a1aa]">
-                          برای ارسال درخواست به سرور، باید ابتدا از زبانه <strong className="text-white">کلیدهای API شبکه‌ای</strong> یک کلید بسازید و آن را در هدر درخواست یا به عنوان پارامتر ارسال کنید.
+                          برای ارسال درخواست به سرور، کلید را از زبانه کلیدهای API بسازید و حتماً از طریق هدرهای درخواست (نه آدرس URL) ارسال کنید. در اولین استفاده، کلید به صورت خودکار روی IP و App ID اپ قفل می‌شود.
                         </p>
                         
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                           <div className="bg-[#09090b] p-3 rounded border border-[#27272a]">
-                            <span className="block text-[#e4e4e7] mb-2 font-bold">روش اول: Header (پیشنهادی)</span>
-                            <pre className="text-emerald-400 font-mono text-[10px] break-words" dir="ltr">
-Authorization: Bearer s_gate_live_xyz...
+                            <span className="block text-[#e4e4e7] mb-2 font-bold">هدرهای الزامی (Zero-Trust Headers)</span>
+                            <pre className="text-emerald-400 font-mono text-[10px] break-words whitespace-pre-wrap" dir="ltr">
+{`Authorization: Bearer s_gate_live_xyz...
+X-App-Id: your-unique-app-id`}
                             </pre>
                           </div>
                           <div className="bg-[#09090b] p-3 rounded border border-[#27272a]">
-                            <span className="block text-[#e4e4e7] mb-2 font-bold">روش دوم: Query Param</span>
+                            <span className="block text-[#e4e4e7] mb-2 font-bold">امضای اختیاری (HMAC-SHA256)</span>
                             <pre className="text-blue-400 font-mono text-[10px] break-words whitespace-pre-wrap" dir="ltr">
-GET /api/external/v1/customers?apiKey=s_gate_live_xyz...
+{`X-Timestamp: 1730000000000
+X-Signature: sha256_hmac(ts.METHOD.path.appId)`}
                             </pre>
                           </div>
                         </div>
@@ -3284,7 +3842,7 @@ GET /api/external/v1/customers?apiKey=s_gate_live_xyz...
                         type="text"
                         value={githubRepoUrl}
                         onChange={(e) => setGithubRepoUrl(e.target.value)}
-                        placeholder="https://github.com/mohammad7375eh/sayan-gateway-management-panel.git"
+                        placeholder="https://github.com/ebaz7/amfer.git"
                         className="flex-1 bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
                       />
                     </div>

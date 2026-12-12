@@ -254,37 +254,79 @@ function doInstall() {
   }
 }
 
+const DEFAULT_REPO_URL = 'https://github.com/ebaz7/amfer.git';
+
 function doUpdate(repoUrl, noRestart = false) {
-  console.log('\n[INFO] Updating Sayan Gateway...');
+  console.log('\n[INFO] Updating Sayan Gateway from GitHub...');
   ensureDir(PM2_HOME);
 
   // MANDATORY AUTOMATIC BACKUP BEFORE UPDATE
   const backupFolder = doBackup('auto_update_github');
-  const storageBackup = path.join(backupFolder, 'gateway_storage.json');
-  const storageTarget = path.join(ROOT_DIR, 'gateway_storage.json');
+  const preserveFiles = ['gateway_storage.json', '.env'];
 
-  if (fs.existsSync(path.join(ROOT_DIR, '.git'))) {
-    if (repoUrl && repoUrl.trim().length > 0) {
-      console.log(`Checking remote repository: ${repoUrl.trim()}`);
-      runCmd(`git remote set-url origin "${repoUrl.trim()}" || git remote add origin "${repoUrl.trim()}"`);
+  const hasGitCli = runCmd('git --version', { silent: true });
+  if (!hasGitCli) {
+    console.error('\n[FATAL] Git is not installed on this system. Install Git for Windows and retry.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  const gitDir = path.join(ROOT_DIR, '.git');
+  const cleanUrl = repoUrl && repoUrl.trim().length > 0 ? repoUrl.trim() : '';
+
+  if (!fs.existsSync(gitDir)) {
+    const targetUrl = cleanUrl || DEFAULT_REPO_URL;
+    console.log(`[INFO] Initializing Git repository for ${targetUrl}...`);
+    if (!runCmd('git init')) {
+      process.exitCode = 1;
+      return false;
     }
-
-    // Prevent tracked runtime config file from blocking git pull
-    runCmd('git checkout -- gateway_storage.json', { silent: true });
-
-    console.log('Pulling latest code from GitHub...');
-    const pulled = runCmd('git pull origin main || git pull origin master || git pull');
-    if (!pulled) {
-      console.log('[WARNING] Git pull had warnings/conflicts. Restoring config backup before continuing...');
-    }
-
-    // Always preserve user's saved DB config & API keys across updates
-    if (fs.existsSync(storageBackup)) {
-      fs.copyFileSync(storageBackup, storageTarget);
-      console.log('[OK] Preserved existing gateway_storage.json settings.');
-    }
+    runCmd(`git remote add origin "${targetUrl}"`);
+  } else if (cleanUrl) {
+    console.log(`[INFO] Using custom repository URL: ${cleanUrl}`);
+    runCmd(`git remote set-url origin "${cleanUrl}"`, { silent: true }) ||
+      runCmd(`git remote add origin "${cleanUrl}"`);
+  } else if (!runCmd('git remote get-url origin', { silent: true })) {
+    console.log(`[INFO] No remote configured. Using default repository: ${DEFAULT_REPO_URL}`);
+    runCmd(`git remote add origin "${DEFAULT_REPO_URL}"`);
   } else {
-    console.log('[INFO] Not a git repository; skipping git pull and rebuilding local files...');
+    console.log('[INFO] Using configured default remote (origin):');
+    runCmd('git remote get-url origin');
+  }
+
+  console.log('Fetching latest code from GitHub...');
+  if (!runCmd('git fetch origin --prune')) {
+    console.error('\n[FATAL] Failed to download from GitHub (git fetch failed). Check internet connection or repository URL.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  let targetRef = 'origin/main';
+  if (!runCmd('git rev-parse --verify origin/main', { silent: true })) {
+    if (runCmd('git rev-parse --verify origin/master', { silent: true })) {
+      targetRef = 'origin/master';
+    } else {
+      console.error('\n[FATAL] Neither origin/main nor origin/master branch was found in remote repository.');
+      process.exitCode = 1;
+      return false;
+    }
+  }
+
+  console.log(`Syncing workspace with ${targetRef}...`);
+  if (!runCmd(`git reset --hard ${targetRef}`)) {
+    console.error('\n[FATAL] Failed to apply downloaded GitHub files.');
+    process.exitCode = 1;
+    return false;
+  }
+
+  // Always preserve user's saved DB config, API keys, and .env across updates
+  for (const file of preserveFiles) {
+    const src = path.join(backupFolder, file);
+    const dest = path.join(ROOT_DIR, file);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, dest);
+      console.log(`[OK] Preserved existing ${file}.`);
+    }
   }
 
   console.log('Verifying source files & dependencies...');

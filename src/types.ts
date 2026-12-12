@@ -14,6 +14,8 @@ export interface DatabaseConfig {
   trustServerCertificate: boolean;
 }
 
+export type KeyLockMode = 'tofu_ip_app' | 'app_only' | 'strict_prebound';
+
 export interface ApiKey {
   id: string;
   name: string;
@@ -22,6 +24,42 @@ export interface ApiKey {
   createdAt: string;
   scope: 'all' | 'readonly' | 'reports_only';
   requestCount: number;
+  lastUsed?: string;
+  expectedAppId?: string;
+  lockMode?: KeyLockMode;
+  boundIp?: string | null;
+  boundAppId?: string | null;
+  lockedAt?: string | null;
+  requireSignature?: boolean;
+  appSecret?: string;
+  blockedAttempts?: number;
+}
+
+export interface SecurityAlert {
+  id: string;
+  timestamp: string;
+  type:
+    | 'ip_mismatch'
+    | 'app_mismatch'
+    | 'invalid_key'
+    | 'signature_failed'
+    | 'sql_blocked'
+    | 'admin_auth_failed'
+    | 'rate_limited';
+  severity: 'medium' | 'high' | 'critical';
+  ip: string;
+  appId?: string;
+  keyId?: string;
+  keyName?: string;
+  endpoint: string;
+  message: string;
+}
+
+export interface AdminAuthStatus {
+  needsSetup: boolean;
+  authenticated: boolean;
+  envPasscodeActive: boolean;
+  lockedUntil?: number | null;
 }
 
 export interface SayanReportQuery {
