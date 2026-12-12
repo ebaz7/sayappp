@@ -1,8 +1,9 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const readline = require('readline');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BACKUPS_DIR = path.join(ROOT_DIR, 'backups');
@@ -547,6 +548,175 @@ async function doInstall() {
 
 const DEFAULT_REPO_URL = 'https://github.com/ebaz7/amfer.git';
 
+function ensureGitInPath() {
+  if (runCmd('git --version', { silent: true })) {
+    return true;
+  }
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'cmd'),
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'cmd'),
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin')
+    ];
+    for (const dir of candidates) {
+      if (dir && fs.existsSync(path.join(dir, 'git.exe'))) {
+        process.env.PATH = `${dir}${path.delimiter}${process.env.PATH || ''}`;
+        if (runCmd('git --version', { silent: true })) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function parseGitHubRepoUrl(rawUrl) {
+  const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  const httpsMatch = cleaned.match(
+    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/tree\/([^/#?]+))?$/i
+  );
+  if (httpsMatch) {
+    return {
+      owner: httpsMatch[1],
+      repo: httpsMatch[2].replace(/\.git$/i, ''),
+      branch: httpsMatch[3] || null
+    };
+  }
+  const sshMatch = cleaned.match(/^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i);
+  if (sshMatch) {
+    return {
+      owner: sshMatch[1],
+      repo: sshMatch[2].replace(/\.git$/i, ''),
+      branch: null
+    };
+  }
+  return null;
+}
+
+function copyDirPreserving(srcDir, destDir) {
+  const skipTopEntries = new Set([
+    '.git',
+    'node_modules',
+    'backups',
+    '.pm2',
+    'gateway_storage.json',
+    '.env'
+  ]);
+
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (destDir === ROOT_DIR && skipTopEntries.has(entry.name)) {
+      continue;
+    }
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      ensureDir(destPath);
+      copyDirPreserving(srcPath, destPath);
+    } else if (entry.isFile()) {
+      ensureDir(path.dirname(destPath));
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+async function downloadAndExtractGitHubZip(repoUrl) {
+  const parsed = parseGitHubRepoUrl(repoUrl);
+  if (!parsed) {
+    console.error(`[FATAL] Cannot download ZIP archive for non-GitHub URL: ${repoUrl}`);
+    return false;
+  }
+
+  const branchCandidates = [];
+  if (parsed.branch) branchCandidates.push(parsed.branch);
+
+  try {
+    const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
+      headers: { 'User-Agent': 'Sayan-Gateway-Updater' }
+    });
+    if (metaRes.ok) {
+      const meta = await metaRes.json();
+      if (meta && meta.default_branch && !branchCandidates.includes(meta.default_branch)) {
+        branchCandidates.push(meta.default_branch);
+      }
+    }
+  } catch (e) {}
+
+  for (const fallbackBranch of ['main', 'master']) {
+    if (!branchCandidates.includes(fallbackBranch)) {
+      branchCandidates.push(fallbackBranch);
+    }
+  }
+
+  const tmpWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sayan-upd-'));
+  const zipPath = path.join(tmpWorkDir, 'repo.zip');
+  const extractDir = path.join(tmpWorkDir, 'extracted');
+  ensureDir(extractDir);
+
+  try {
+    let downloadedBranch = null;
+    for (const branch of branchCandidates) {
+      const archiveUrl = `https://github.com/${parsed.owner}/${parsed.repo}/archive/refs/heads/${encodeURIComponent(branch)}.zip`;
+      console.log(`[INFO] Downloading GitHub archive (${branch}): ${archiveUrl}`);
+      const res = await fetch(archiveUrl, {
+        headers: { 'User-Agent': 'Sayan-Gateway-Updater' },
+        redirect: 'follow'
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        fs.writeFileSync(zipPath, buf);
+        downloadedBranch = branch;
+        break;
+      }
+    }
+
+    if (!downloadedBranch) {
+      console.error('[FATAL] Failed to download GitHub archive from any branch (main/master).');
+      return false;
+    }
+
+    console.log(`[INFO] Extracting archive (${downloadedBranch})...`);
+    let extractedOk = false;
+    try {
+      execFileSync('tar', ['-xf', zipPath, '-C', extractDir], { stdio: 'pipe' });
+      extractedOk = true;
+    } catch (e) {
+      if (process.platform === 'win32') {
+        try {
+          const psCmd = `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`;
+          execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], { stdio: 'pipe' });
+          extractedOk = true;
+        } catch (psErr) {
+          console.error('[ERROR] Failed to extract ZIP archive:', psErr.message);
+        }
+      } else {
+        try {
+          execFileSync('unzip', ['-q', '-o', zipPath, '-d', extractDir], { stdio: 'pipe' });
+          extractedOk = true;
+        } catch (uErr) {}
+      }
+    }
+
+    if (!extractedOk) {
+      console.error('[FATAL] Could not extract downloaded GitHub ZIP archive.');
+      return false;
+    }
+
+    const innerEntries = fs.readdirSync(extractDir, { withFileTypes: true }).filter(e => e.isDirectory());
+    const sourceRoot = innerEntries.length === 1 ? path.join(extractDir, innerEntries[0].name) : extractDir;
+
+    console.log('[INFO] Applying updated files to workspace...');
+    copyDirPreserving(sourceRoot, ROOT_DIR);
+    console.log('[OK] GitHub archive files applied successfully.');
+    return true;
+  } finally {
+    try {
+      fs.rmSync(tmpWorkDir, { recursive: true, force: true });
+    } catch (e) {}
+  }
+}
+
 async function doUpdate(repoUrl, noRestart = false) {
   console.log('\n[INFO] Updating Sayan Gateway from GitHub...');
   ensureDir(PM2_HOME);
@@ -558,59 +728,83 @@ async function doUpdate(repoUrl, noRestart = false) {
   const backupFolder = doBackup('auto_update_github');
   const preserveFiles = ['gateway_storage.json', '.env'];
 
-  const hasGitCli = runCmd('git --version', { silent: true });
-  if (!hasGitCli) {
-    console.error('\n[FATAL] Git is not installed on this system. Install Git for Windows and retry.');
-    process.exitCode = 1;
-    return false;
-  }
+  const cleanUrl = repoUrl && repoUrl.trim().length > 0 ? repoUrl.trim().replace(/\/+$/, '') : '';
+  const hasGitCli = ensureGitInPath();
+  let effectiveRepoUrl = cleanUrl || DEFAULT_REPO_URL;
+  let syncedViaGit = false;
 
-  const gitDir = path.join(ROOT_DIR, '.git');
-  const cleanUrl = repoUrl && repoUrl.trim().length > 0 ? repoUrl.trim() : '';
-
-  if (!fs.existsSync(gitDir)) {
-    const targetUrl = cleanUrl || DEFAULT_REPO_URL;
-    console.log(`[INFO] Initializing Git repository for ${targetUrl}...`);
-    if (!runCmd('git init')) {
-      process.exitCode = 1;
-      return false;
-    }
-    runCmd(`git remote add origin "${targetUrl}"`);
-  } else if (cleanUrl) {
-    console.log(`[INFO] Using custom repository URL: ${cleanUrl}`);
-    runCmd(`git remote set-url origin "${cleanUrl}"`, { silent: true }) ||
-      runCmd(`git remote add origin "${cleanUrl}"`);
-  } else if (!runCmd('git remote get-url origin', { silent: true })) {
-    console.log(`[INFO] No remote configured. Using default repository: ${DEFAULT_REPO_URL}`);
-    runCmd(`git remote add origin "${DEFAULT_REPO_URL}"`);
-  } else {
-    console.log('[INFO] Using configured default remote (origin):');
-    runCmd('git remote get-url origin');
-  }
-
-  console.log('Fetching latest code from GitHub...');
-  if (!runCmd('git fetch origin --prune')) {
-    console.error('\n[FATAL] Failed to download from GitHub (git fetch failed). Check internet connection or repository URL.');
-    process.exitCode = 1;
-    return false;
-  }
-
-  let targetRef = 'origin/main';
-  if (!runCmd('git rev-parse --verify origin/main', { silent: true })) {
-    if (runCmd('git rev-parse --verify origin/master', { silent: true })) {
-      targetRef = 'origin/master';
+  if (hasGitCli) {
+    const gitDir = path.join(ROOT_DIR, '.git');
+    if (!fs.existsSync(gitDir)) {
+      console.log(`[INFO] Initializing Git repository for ${effectiveRepoUrl}...`);
+      if (runCmd('git init')) {
+        runCmd(`git remote add origin "${effectiveRepoUrl}"`, { silent: true });
+      }
+    } else if (cleanUrl) {
+      console.log(`[INFO] Using custom repository URL: ${cleanUrl}`);
+      runCmd(`git remote set-url origin "${cleanUrl}"`, { silent: true }) ||
+        runCmd(`git remote add origin "${cleanUrl}"`, { silent: true });
     } else {
-      console.error('\n[FATAL] Neither origin/main nor origin/master branch was found in remote repository.');
+      try {
+        const existingOrigin = execSync('git remote get-url origin', { cwd: ROOT_DIR, stdio: 'pipe' }).toString().trim();
+        if (existingOrigin) {
+          effectiveRepoUrl = existingOrigin;
+          console.log(`[INFO] Using configured remote (origin): ${effectiveRepoUrl}`);
+        } else {
+          runCmd(`git remote add origin "${DEFAULT_REPO_URL}"`, { silent: true });
+        }
+      } catch (e) {
+        console.log(`[INFO] No remote configured. Using default repository: ${DEFAULT_REPO_URL}`);
+        runCmd(`git remote add origin "${DEFAULT_REPO_URL}"`, { silent: true });
+      }
+    }
+
+    console.log('Fetching latest code from GitHub via Git...');
+    if (runCmd('git fetch origin --prune')) {
+      let targetBranch = null;
+      try {
+        const headRef = execSync('git symbolic-ref refs/remotes/origin/HEAD', { cwd: ROOT_DIR, stdio: 'pipe' })
+          .toString()
+          .trim();
+        if (headRef.startsWith('refs/remotes/origin/')) {
+          targetBranch = headRef.slice('refs/remotes/origin/'.length);
+        }
+      } catch (e) {}
+
+      if (!targetBranch) {
+        if (runCmd('git rev-parse --verify origin/main', { silent: true })) {
+          targetBranch = 'main';
+        } else if (runCmd('git rev-parse --verify origin/master', { silent: true })) {
+          targetBranch = 'master';
+        }
+      }
+
+      if (targetBranch) {
+        const targetRef = `origin/${targetBranch}`;
+        console.log(`Syncing workspace with ${targetRef}...`);
+        if (
+          runCmd(`git checkout -f -B "${targetBranch}" "${targetRef}"`) ||
+          runCmd(`git reset --hard "${targetRef}"`)
+        ) {
+          syncedViaGit = true;
+        }
+      }
+    }
+
+    if (!syncedViaGit) {
+      console.warn('[WARN] Git sync could not complete cleanly. Trying direct GitHub ZIP download fallback...');
+    }
+  } else {
+    console.log('[INFO] Git CLI is not installed on this system. Downloading update directly as GitHub ZIP...');
+  }
+
+  if (!syncedViaGit) {
+    const zipOk = await downloadAndExtractGitHubZip(effectiveRepoUrl);
+    if (!zipOk) {
+      console.error('\n[FATAL] Failed to download update from GitHub. Check internet connection or repository URL.');
       process.exitCode = 1;
       return false;
     }
-  }
-
-  console.log(`Syncing workspace with ${targetRef}...`);
-  if (!runCmd(`git reset --hard ${targetRef}`)) {
-    console.error('\n[FATAL] Failed to apply downloaded GitHub files.');
-    process.exitCode = 1;
-    return false;
   }
 
   // Always preserve user's saved DB config, API keys, and .env across updates
@@ -623,7 +817,7 @@ async function doUpdate(repoUrl, noRestart = false) {
     }
   }
 
-  // Re-apply configured custom port after git reset so ecosystem.config.cjs & .env stay synced
+  // Re-apply configured custom port after sync so ecosystem.config.cjs & .env stay synced
   savePortConfig(chosenPort);
   console.log(`[OK] Applied configured App Port: ${chosenPort}`);
 
@@ -634,7 +828,7 @@ async function doUpdate(repoUrl, noRestart = false) {
     return false;
   }
 
-  if (!runCmd('npm install')) {
+  if (!runCmd('npm install --no-audit --no-fund')) {
     console.error('\n[FATAL] npm install failed. Aborting update.');
     process.exitCode = 1;
     return false;

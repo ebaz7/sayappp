@@ -41,11 +41,7 @@ cls
 echo === INSTALLING SAYAN GATEWAY ===
 call :ENSURE_NODE
 if %errorlevel% neq 0 goto ERR_PAUSE
-node scripts/manager_cli.cjs install
-if %errorlevel% neq 0 echo [FAILED] Installation stopped due to errors above.
-echo.
-pause
-goto MENU
+(node scripts/manager_cli.cjs install & if errorlevel 1 echo [FAILED] Installation stopped due to errors above. & echo. & pause & goto MENU)
 
 :UPD
 cls
@@ -54,15 +50,11 @@ call :ENSURE_NODE
 if %errorlevel% neq 0 goto ERR_PAUSE
 set "repourl="
 set /p "repourl=Enter Git URL (leave blank for default: https://github.com/ebaz7/amfer.git): "
-if "%repourl%"=="" (
-  node scripts/manager_cli.cjs update
-) else (
-  node scripts/manager_cli.cjs update "%repourl%"
-)
-if %errorlevel% neq 0 echo [FAILED] Update stopped due to errors above.
-echo.
-pause
-goto MENU
+if "%repourl%"=="" goto UPD_DEFAULT
+(node scripts/manager_cli.cjs update "%repourl%" & if errorlevel 1 echo [FAILED] Update stopped due to errors above. & echo. & pause & goto MENU)
+
+:UPD_DEFAULT
+(node scripts/manager_cli.cjs update & if errorlevel 1 echo [FAILED] Update stopped due to errors above. & echo. & pause & goto MENU)
 
 :UNINST
 cls

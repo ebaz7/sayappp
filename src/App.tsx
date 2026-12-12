@@ -462,9 +462,8 @@ export default function App() {
         return;
       }
     }
-    if (!confirm("آیا مایل به دریافت آخرین تغییرات سورس‌کد از گیت‌هاب و بیلد مجدد پروژه هستید؟")) return;
     setGithubLoading(true);
-    setGithubLog("در حال برقراری ارتباط با گیت‌هاب و دریافت آخرین تغییرات کدهای نرم‌افزار...");
+    setGithubLog("در حال اتصال به گیت‌هاب، دریافت آخرین سورس‌کد و بیلد مجدد پروژه... (لطفاً چند لحظه صبر کنید)");
     try {
       const res = await authFetch("/api/gateway/github/update", {
         method: "POST",
@@ -490,13 +489,17 @@ export default function App() {
 
   const handleGithubInstall = async () => {
     if (!githubRepoUrl.trim()) return;
+    const trimmedPort = githubPort.trim();
     setGithubLoading(true);
     setGithubLog(`در حال اتصال و نصب از مخزن: ${githubRepoUrl}...`);
     try {
       const res = await authFetch("/api/gateway/github/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repoUrl: githubRepoUrl })
+        body: JSON.stringify({
+          repoUrl: githubRepoUrl,
+          port: trimmedPort ? Number(trimmedPort) : undefined
+        })
       });
       const data = await res.json();
       if (data.success) {
@@ -513,7 +516,6 @@ export default function App() {
   };
 
   const handleGithubUninstall = async () => {
-    if (!confirm("آیا از آن‌اینستال و قطع ارتباط با مخزن گیت‌هاب اطمینان دارید؟")) return;
     setGithubLoading(true);
     try {
       const res = await authFetch("/api/gateway/github/uninstall", { method: "POST" });
@@ -3037,14 +3039,14 @@ Working Directory: C:\\sayan-gateway-management-panel
                           <option value="reports_only">محدود به گزارش‌های تاییدشده (queryId - ایمن‌ترین)</option>
                           <option value="readonly">فقط خواندنی عمومی (مشتریان، فاکتورها، کالاها، queryId)</option>
                           <option value="all">خواندنی کامل + کوئری SELECT با فیلتر امنیتی</option>
-                          <option value="read_write">خواندن و نوشتن ایمن (SELECT + INSERT/UPDATE کنترل‌شده)</option>
+                          <option value="read_write">خواندن و نوشتن سازمانی سایان (T-SQL کامل با قفل اپ و IP)</option>
                         </select>
                       </div>
 
                       {newKeyScope === "read_write" && (
                         <div className="space-y-1.5 p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/25">
                           <label className="text-[11px] text-amber-300 font-medium block">
-                            جداول مجاز برای نوشتن (اختیاری - با کاما جدا کنید):
+                            جداول مجاز برای نوشتن (اختیاری - خالی = تمام جداول سایان):
                           </label>
                           <input
                             type="text"
@@ -3055,7 +3057,7 @@ Working Directory: C:\\sayan-gateway-management-panel
                             placeholder="tblCustomer, tblFactor"
                           />
                           <p className="text-[10px] text-[#a1a1aa] leading-relaxed">
-                            حفاظت کامل فعال است: دستورات <span className="font-mono text-rose-300">DELETE / DROP / TRUNCATE / EXEC</span>، اجرای چند دستور باهم و <span className="font-mono text-amber-300">UPDATE</span> بدون شرط <span className="font-mono">WHERE</span> مسدود می‌شوند. با پر کردن کادر بالا، نوشتن فقط روی همین جداول مجاز خواهد بود.
+                            کوئری‌ها و تراکنش‌های کامل سایان (تا ۱۰۰٬۰۰۰ کاراکتر) فقط برای همین <span className="font-mono text-blue-300">App ID + IP</span> قفل‌شده اجرا می‌شوند و تنها دستورات تخریبی سرور (<span className="font-mono text-rose-300">DROP / TRUNCATE / xp_cmdshell / OPENROWSET</span>) مسدود می‌مانند.
                           </p>
                         </div>
                       )}

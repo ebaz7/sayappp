@@ -53,7 +53,7 @@ function getPm2Bin() {
 }
 
 function isValidGitUrl(url: string): boolean {
-  return /^(https?:\/\/|git@)[a-zA-Z0-9._:/@-]+(?:\.git)?$/.test(url.trim());
+  return /^(https?:\/\/|git@)[a-zA-Z0-9._:/@-]+(?:\/)?(?:\.git)?$/.test(url.trim());
 }
 
 // Origin-restricted CORS for authenticated admin routes; external API routes are server-to-server
@@ -96,7 +96,7 @@ app.use((req, res, next) => {
   return res.status(403).json({ success: false, error: "Cross-origin admin request blocked" });
 });
 
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 // Path for permanent / local storage
 const DB_FILE = process.env.SAYAN_STORAGE_FILE
@@ -562,6 +562,83 @@ function recordSecurityAlert(alert: Omit<SecurityAlert, "id" | "timestamp">) {
   saveStorage(storage, true);
 }
 
+function stripSqlStringsAndComments(sql: string): { ok: boolean; stripped: string; error?: string } {
+  const out: string[] = [];
+  const len = sql.length;
+  let i = 0;
+  let inString = false;
+  let blockCommentDepth = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : "";
+
+    if (inString) {
+      if (ch === "'") {
+        if (next === "'") {
+          i += 2;
+          continue;
+        }
+        inString = false;
+        out.push("''");
+        i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "*" && next === "/") {
+        blockCommentDepth -= 1;
+        if (blockCommentDepth === 0) out.push(" ");
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      inString = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      out.push(" ");
+      i += 2;
+      while (i < len && sql[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  if (inString) {
+    return { ok: false, stripped: "", error: "رشته متنی SQL بسته نشده است (Unclosed string literal)." };
+  }
+  if (blockCommentDepth > 0) {
+    return { ok: false, stripped: "", error: "کامنت بلوکی SQL بسته نشده است (Unclosed block comment)." };
+  }
+
+  return { ok: true, stripped: out.join("") };
+}
+
 function validateReadOnlySql(rawSql: unknown): { ok: boolean; error?: string } {
   if (typeof rawSql !== "string") {
     return { ok: false, error: "ساختار کوئری معتبر نیست." };
@@ -570,23 +647,25 @@ function validateReadOnlySql(rawSql: unknown): { ok: boolean; error?: string } {
   if (!trimmed) {
     return { ok: false, error: "متن کوئری خالی است." };
   }
-  if (trimmed.length > 4000) {
-    return { ok: false, error: "طول کوئری بیش از حد مجاز است." };
+  if (trimmed.length > 50_000) {
+    return { ok: false, error: "طول کوئری خواندنی بیش از حد مجاز (۵۰٬۰۰۰ کاراکتر) است." };
   }
-  // Block SQL comments which can hide malicious statements or bypass filters
-  if (trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
-    return { ok: false, error: "استفاده از کامنت‌های SQL (-- یا /* */) مجاز نیست." };
+  const cleaned = stripSqlStringsAndComments(trimmed);
+  if (!cleaned.ok) {
+    return { ok: false, error: cleaned.error };
   }
-  // Strip single-quoted string literals before structural checks
-  const withoutStrings = trimmed.replace(/'(?:''|[^'])*'/g, "''");
-  // Allow at most a single trailing semicolon; block stacked multi-statements
-  const bodyNoTrailingSemi = withoutStrings.replace(/;\s*$/, "");
+  const normalized = cleaned.stripped.trim();
+  if (!normalized) {
+    return { ok: false, error: "متن کوئری خالی است." };
+  }
+  // Allow at most a single trailing semicolon; block stacked multi-statements in read-only mode
+  const bodyNoTrailingSemi = normalized.replace(/;\s*$/, "");
   if (bodyNoTrailingSemi.includes(";")) {
-    return { ok: false, error: "اجرای چند دستور هم‌زمان (Stacked Queries با ;) مجاز نیست." };
+    return { ok: false, error: "اجرای چند دستور هم‌زمان (Stacked Queries با ;) در حالت فقط‌خواندنی مجاز نیست." };
   }
   // Must start with SELECT or WITH (read-only CTE)
   if (!/^(select|with)\b/i.test(bodyNoTrailingSemi)) {
-    return { ok: false, error: "فقط دستورات خواندنی SELECT یا WITH مجاز هستند." };
+    return { ok: false, error: "در حالت فقط‌خواندنی، فقط دستورات SELECT یا WITH مجاز هستند." };
   }
   const forbiddenTokens = [
     "drop", "delete", "truncate", "update", "insert", "alter", "create",
@@ -634,106 +713,80 @@ function validateControlledWriteSql(
   if (!trimmed) {
     return { ok: false, error: "متن کوئری خالی است." };
   }
-  if (trimmed.length > 4000) {
-    return { ok: false, error: "طول کوئری بیش از حد مجاز است." };
-  }
-  if (trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
-    return { ok: false, error: "استفاده از کامنت‌های SQL (-- یا /* */) مجاز نیست." };
-  }
-  const withoutStrings = trimmed.replace(/'(?:''|[^'])*'/g, "''");
-  const bodyNoTrailingSemi = withoutStrings.replace(/;\s*$/, "");
-  if (bodyNoTrailingSemi.includes(";")) {
-    return { ok: false, error: "اجرای چند دستور هم‌زمان (Stacked Queries با ;) مجاز نیست." };
+  if (trimmed.length > 100_000) {
+    return { ok: false, error: "طول کوئری بیش از حد مجاز (۱۰۰٬۰۰۰ کاراکتر) است." };
   }
 
-  // Read queries still pass through strict read-only validator
-  if (/^(select|with)\b/i.test(bodyNoTrailingSemi)) {
-    const ro = validateReadOnlySql(rawSql);
-    return ro.ok ? { ok: true, mode: "read" } : { ok: false, error: ro.error };
+  const cleaned = stripSqlStringsAndComments(trimmed);
+  if (!cleaned.ok) {
+    return { ok: false, error: cleaned.error };
   }
 
-  // Only controlled INSERT or UPDATE writes are allowed; DELETE/DDL/EXEC remain strictly blocked
-  if (!/^(insert|update)\b/i.test(bodyNoTrailingSemi)) {
-    return {
-      ok: false,
-      error: "در حالت دسترسی خواندن و نوشتن ایمن فقط دستورات SELECT، INSERT و UPDATE (با شرط WHERE) مجاز هستند."
-    };
+  const normalized = cleaned.stripped.trim();
+  if (!normalized) {
+    return { ok: false, error: "متن کوئری خالی است." };
   }
 
-  const forbiddenWriteTokens = [
-    "drop", "delete", "truncate", "alter", "create", "exec", "execute",
-    "merge", "bulk", "openrowset", "opendatasource", "openquery", "openxml",
-    "backup", "restore", "shutdown", "kill", "grant", "revoke", "deny",
-    "waitfor", "dbcc", "reconfigure"
-  ];
-  for (const kw of forbiddenWriteTokens) {
-    if (new RegExp(`\\b${kw}\\b`, "i").test(bodyNoTrailingSemi)) {
-      return {
-        ok: false,
-        error: `دستور یا کلیدواژه پرخطر (${kw.toUpperCase()}) در گیت‌وی امن مسدود است.`
-      };
-    }
+  // Hard server-safety guardrails: block catastrophic DDL / RCE / server-level takeover
+  // while permitting full Sayan ERP T-SQL transactions (BEGIN TRAN, DECLARE, TRY/CATCH, multi-INSERT/UPDATE, #temp tables)
+  if (/\bdrop\s+(?:database|schema|view|proc(?:edure)?|function|trigger|index|login|user)\b/i.test(normalized)) {
+    return { ok: false, error: "دستور تخریبی DROP روی ساختار دیتابیس یا سرور مسدود است." };
   }
-  if (/\b(xp_|sp_)\w*/i.test(bodyNoTrailingSemi)) {
-    return { ok: false, error: "فراخوانی روال‌های سیستمی SQL Server مجاز نیست." };
+  if (/\bdrop\s+table\s+(?!#)(?:\[?[\w]+\]?\s*\.\s*)?\[?(?!#)[\w]+\]?/i.test(normalized)) {
+    return { ok: false, error: "حذف جداول اصلی دیتابیس (DROP TABLE) مسدود است." };
   }
-  if (/\b(sys|information_schema|msdb|master|model|tempdb)\s*\./i.test(bodyNoTrailingSemi)) {
-    return { ok: false, error: "نوشتن یا تغییر جداول سیستمی SQL Server مجاز نیست." };
+  if (/\btruncate\s+table\s+(?!#)/i.test(normalized)) {
+    return { ok: false, error: "پاک‌سازی کامل جدول (TRUNCATE TABLE) مسدود است." };
   }
-
-  let targetTable = "";
-  let schemaName = "";
-
-  if (/^insert\b/i.test(bodyNoTrailingSemi)) {
-    const m = bodyNoTrailingSemi.match(
-      /^insert\s+into\s+(?:\[?([a-zA-Z0-9_]+)\]?\s*\.\s*)?\[?([a-zA-Z0-9_]+)\]?\s*(?:\(|\bvalues\b|\boutput\b)/i
-    );
-    if (!m) {
-      return { ok: false, error: "ساختار دستور INSERT معتبر نیست (فرمت مجاز: INSERT INTO TableName (...) VALUES (...))." };
-    }
-    schemaName = (m[1] || "").toLowerCase();
-    targetTable = m[2];
-    // Prevent secondary SELECT ... INTO constructs
-    const afterInsertInto = bodyNoTrailingSemi.slice(m[0].length);
-    if (/\binto\b/i.test(afterInsertInto)) {
-      return { ok: false, error: "استفاده از ساختار INTO در ادامه دستور مجاز نیست." };
-    }
-  } else {
-    const m = bodyNoTrailingSemi.match(
-      /^update\s+(?:\[?([a-zA-Z0-9_]+)\]?\s*\.\s*)?\[?([a-zA-Z0-9_]+)\]?\s+set\b/i
-    );
-    if (!m) {
-      return { ok: false, error: "ساختار دستور UPDATE معتبر نیست (فرمت مجاز: UPDATE TableName SET ... WHERE ...)." };
-    }
-    schemaName = (m[1] || "").toLowerCase();
-    targetTable = m[2];
-    if (/\binto\b/i.test(bodyNoTrailingSemi)) {
-      return { ok: false, error: "استفاده از INTO داخل UPDATE مجاز نیست." };
-    }
-    if (!/\bwhere\b/i.test(bodyNoTrailingSemi)) {
-      return { ok: false, error: "برای امنیت داده‌ها، دستور UPDATE بدون شرط WHERE مسدود است." };
-    }
-    if (/\bwhere\s+(?:1\s*=\s*1\b|0\s*=\s*0\b|true\b|''\s*=\s*''(?=\s|$))/i.test(bodyNoTrailingSemi)) {
-      return { ok: false, error: "شرط WHERE همیشه‌صحیح (مثل 1=1) در UPDATE مجاز نیست." };
-    }
+  if (/\b(?:alter|create)\s+(?:database|login|server|endpoint|credential|certificate|asymmetric|symmetric)\b/i.test(normalized)) {
+    return { ok: false, error: "تغییر ساختار سرور یا لاگین‌های SQL Server مسدود است." };
+  }
+  if (/\b(?:shutdown|reconfigure|dbcc|openrowset|opendatasource|openquery|openxml|bulk\s+insert|backup\s+database|restore\s+database)\b/i.test(normalized)) {
+    return { ok: false, error: "دستورات مدیریتی و سیستمی پرخطر SQL Server مسدود هستند." };
+  }
+  if (/\b(?:xp_cmdshell|xp_reg\w*|xp_fileexist|xp_dirtree|sp_configure|sp_oacreate|sp_oamethod|sp_addlogin|sp_addsrvrolemember|sp_password)\b/i.test(normalized)) {
+    return { ok: false, error: "فراخوانی روال‌های سیستمی پرخطر SQL Server مجاز نیست." };
+  }
+  if (/\b(?:master|msdb|model)\s*\.\s*(?:\[?\w+\]?\s*\.\s*)?\[?\w+\]?/i.test(normalized)) {
+    return { ok: false, error: "دسترسی مستقیم به دیتابیس‌های سیستمی SQL Server (master/msdb/model) مجاز نیست." };
   }
 
-  if (schemaName && schemaName !== "dbo") {
-    return { ok: false, error: `نوشتن فقط روی اسکیما dbo مجاز است (اسکیما «${schemaName}» مسدود شد).` };
-  }
-
+  // Optional allowlist enforcement when admin explicitly configures allowedTables on this key
   const normalizedAllowlist = normalizeAllowedTables(allowedTables);
-  if (normalizedAllowlist.length > 0) {
-    const isAllowed = normalizedAllowlist.some(t => t.toLowerCase() === targetTable.toLowerCase());
-    if (!isAllowed) {
+  const touchedTables: string[] = [];
+  const writeTargetRegex = /\b(?:insert\s+(?:into\s+)?|update\s+|delete\s+(?:from\s+)?)(?:\[?([a-zA-Z0-9_]+)\]?\s*\.\s*)?\[?([#@]?[a-zA-Z0-9_]+)\]?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = writeTargetRegex.exec(normalized)) !== null) {
+    const tbl = (match[2] || "").trim();
+    if (!tbl || tbl.startsWith("#") || tbl.startsWith("@")) continue;
+    const lowerTbl = tbl.toLowerCase();
+    // Skip T-SQL keywords that can follow INSERT/UPDATE/DELETE in syntax like OUTPUT/TOP/SET
+    if (["top", "output", "set", "from", "into", "where", "values", "select"].includes(lowerTbl)) continue;
+    if (!touchedTables.some(t => t.toLowerCase() === lowerTbl)) {
+      touchedTables.push(tbl);
+    }
+    if (normalizedAllowlist.length > 0 && !normalizedAllowlist.some(t => t.toLowerCase() === lowerTbl)) {
       return {
         ok: false,
-        error: `نوشتن روی جدول «${targetTable}» برای این کلید مجاز نیست. جداول مجاز: ${normalizedAllowlist.join(", ")}`
+        error: `نوشتن روی جدول «${tbl}» برای این کلید مجاز نیست. جداول مجاز: ${normalizedAllowlist.join(", ")}`
       };
     }
   }
 
-  return { ok: true, mode: "write", targetTable };
+  // Single pure SELECT / WITH query runs as read mode; multi-statement or write T-SQL runs as write mode
+  const bodyNoTrailingSemi = normalized.replace(/;\s*$/, "");
+  if (!bodyNoTrailingSemi.includes(";") && /^(select|with)\b/i.test(bodyNoTrailingSemi)) {
+    const ro = validateReadOnlySql(rawSql);
+    if (ro.ok) {
+      return { ok: true, mode: "read" };
+    }
+  }
+
+  return {
+    ok: true,
+    mode: "write",
+    targetTable: touchedTables[0] || "Sayan T-SQL"
+  };
 }
 
 function hashPassword(password: string, salt?: string) {
@@ -762,7 +815,17 @@ function safeEqualStrings(a: string, b: string): boolean {
 const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const adminSessions = new Map<string, { expiresAt: number; ip: string }>();
 const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
-const externalRateMap = new Map<string, { count: number; resetAt: number }>();
+const UNTRUSTED_RATE_LIMIT_PER_MIN = 60;
+const TRUSTED_APP_RATE_LIMIT_PER_MIN = 3000;
+const externalRateMap = new Map<string, { count: number; resetAt: number; alerted?: boolean }>();
+const trustedAppRateMap = new Map<string, { count: number; resetAt: number; alerted?: boolean }>();
+
+function pruneRateMap(map: Map<string, { count: number; resetAt: number; alerted?: boolean }>, nowMs: number) {
+  if (map.size <= 1000) return;
+  for (const [k, v] of map.entries()) {
+    if (nowMs > v.resetAt) map.delete(k);
+  }
+}
 
 function getEnvAdminPasscode(): string {
   return (process.env.ADMIN_PASSCODE || "").trim();
@@ -1076,7 +1139,7 @@ app.post("/api/manager/cli", (req, res) => {
     args.push(`--port=${parsedPort}`);
   }
 
-  execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 180000 }, (err, stdout, stderr) => {
+  execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 300000 }, (err, stdout, stderr) => {
     if (err) {
       return res.status(500).json({
         success: false,
@@ -1198,7 +1261,7 @@ app.post("/api/gateway/github/update", (req, res) => {
   if (repoUrl) args.push(repoUrl);
   if (customPort) args.push(`--port=${customPort}`);
 
-  execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 180000 }, (error, stdout, stderr) => {
+  execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 300000 }, (error, stdout, stderr) => {
     if (error) {
       console.error("[GitHub Update Failed]:", stderr || error.message);
       return res.status(500).json({
@@ -1228,22 +1291,29 @@ app.post("/api/gateway/github/update", (req, res) => {
 });
 
 app.post("/api/gateway/github/install", (req, res) => {
-  const { repoUrl } = req.body;
+  const { repoUrl, port } = req.body;
   if (!repoUrl || typeof repoUrl !== "string" || !isValidGitUrl(repoUrl)) {
     return res.status(400).json({ success: false, error: "آدرس مخزن گیت‌هاب معتبر وارد نشده است." });
   }
 
   const safeUrl = repoUrl.trim();
-  const cmd = `git remote remove origin 2>nul || true && git remote add origin "${safeUrl}" && git fetch origin && (git checkout -b main origin/main || git checkout main || git checkout -b master origin/master || git checkout master) && npm run build`;
+  const scriptPath = path.join(APP_ROOT, "scripts", "manager_cli.cjs");
+  const args = [scriptPath, "update", "--no-restart", "--no-prompt", safeUrl];
+  if (port !== undefined && port !== null && String(port).trim() !== "") {
+    const parsedPort = Number(String(port).trim());
+    if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+      args.push(`--port=${parsedPort}`);
+    }
+  }
 
-  exec(cmd, { cwd: APP_ROOT, timeout: 180000 }, (error, stdout, stderr) => {
+  execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 300000 }, (error, stdout, stderr) => {
     if (error) {
       return res.status(500).json({ success: false, error: error.message, details: stderr || stdout });
     }
     res.json({
       success: true,
       output: stdout,
-      message: `مخزن گیت‌هاب (${safeUrl}) با موفقیت نصب و متصل شد.`
+      message: `مخزن گیت‌هاب (${safeUrl}) با موفقیت نصب و بروزرسانی شد.`
     });
   });
 });
@@ -2417,28 +2487,8 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
 
   const clientIp = normalizeClientIp(req);
   const nowMs = Date.now();
-
-  // Per-IP sliding window rate limiter (max 120 requests/min)
-  const rl = externalRateMap.get(clientIp);
-  if (!rl || nowMs > rl.resetAt) {
-    externalRateMap.set(clientIp, { count: 1, resetAt: nowMs + 60_000 });
-  } else {
-    rl.count += 1;
-    if (rl.count > 120) {
-      recordSecurityAlert({
-        type: "rate_limited",
-        severity: "high",
-        ip: clientIp,
-        endpoint: req.originalUrl || req.url,
-        message: `محدودیت نرخ درخواست (Rate Limit) از IP ${clientIp} فعال شد.`
-      });
-      return res.status(429).json({
-        success: false,
-        error: "Too Many Requests",
-        message: "تعداد درخواست‌ها بیش از حد مجاز است."
-      });
-    }
-  }
+  pruneRateMap(externalRateMap, nowMs);
+  pruneRateMap(trustedAppRateMap, nowMs);
 
   let providedKey = "";
   if (req.headers.authorization && req.headers.authorization.startsWith("Bearer ")) {
@@ -2453,6 +2503,45 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
     ? storage.keys.find((k: ApiKey) => k.key.length === providedKey.length && safeEqualStrings(k.key, providedKey))
     : undefined;
 
+  const isPreVerifiedTrustedCaller = Boolean(
+    foundKey &&
+    foundKey.status === "active" &&
+    providedAppId &&
+    (!foundKey.expectedAppId || providedAppId === foundKey.expectedAppId) &&
+    (!foundKey.boundAppId || providedAppId === foundKey.boundAppId) &&
+    (foundKey.lockMode === "app_only" || !foundKey.boundIp || foundKey.boundIp === clientIp)
+  );
+
+  // Strict per-IP rate limit for untrusted / failed / probing callers (never blocks an already-verified locked app)
+  const untrustedRl = externalRateMap.get(clientIp);
+  if (!isPreVerifiedTrustedCaller && untrustedRl && nowMs <= untrustedRl.resetAt && untrustedRl.count >= UNTRUSTED_RATE_LIMIT_PER_MIN) {
+    if (!untrustedRl.alerted) {
+      untrustedRl.alerted = true;
+      recordSecurityAlert({
+        type: "rate_limited",
+        severity: "high",
+        ip: clientIp,
+        appId: providedAppId || undefined,
+        endpoint: req.originalUrl || req.url,
+        message: `محدودیت نرخ درخواست‌های نامعتبر (Rate Limit) از IP ${clientIp} فعال شد.`
+      });
+    }
+    return res.status(429).json({
+      success: false,
+      error: "Too Many Requests",
+      message: "تعداد درخواست‌های نامعتبر از این IP بیش از حد مجاز است."
+    });
+  }
+
+  const recordUntrustedHit = () => {
+    const cur = externalRateMap.get(clientIp);
+    if (!cur || nowMs > cur.resetAt) {
+      externalRateMap.set(clientIp, { count: 1, resetAt: nowMs + 60_000, alerted: false });
+    } else {
+      cur.count += 1;
+    }
+  };
+
   const rejectRequest = (
     statusCode: number,
     errorCode: string,
@@ -2460,6 +2549,8 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
     alertType?: SecurityAlert["type"],
     severity: SecurityAlert["severity"] = "high"
   ) => {
+    recordUntrustedHit();
+
     const hitLog: LogEntry = {
       id: `api-hit-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
       timestamp: new Date().toISOString(),
@@ -2613,6 +2704,35 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
     }
   }
 
+  // Generous safety ceiling for fully verified trusted apps (protects SQL pool from runaway loops without blocking ERP bursts)
+  const trustedBucketKey = `${foundKey.id}:${clientIp}`;
+  const trustedRl = trustedAppRateMap.get(trustedBucketKey);
+  if (!trustedRl || nowMs > trustedRl.resetAt) {
+    trustedAppRateMap.set(trustedBucketKey, { count: 1, resetAt: nowMs + 60_000, alerted: false });
+  } else {
+    trustedRl.count += 1;
+    if (trustedRl.count > TRUSTED_APP_RATE_LIMIT_PER_MIN) {
+      if (!trustedRl.alerted) {
+        trustedRl.alerted = true;
+        recordSecurityAlert({
+          type: "rate_limited",
+          severity: "medium",
+          ip: clientIp,
+          appId: providedAppId,
+          keyId: foundKey.id,
+          keyName: foundKey.name,
+          endpoint: req.originalUrl || req.url,
+          message: `سقف ایمنی ترافیک (${TRUSTED_APP_RATE_LIMIT_PER_MIN} درخواست در دقیقه) برای اپ معتبر «${foundKey.name}» از IP ${clientIp} فعال شد.`
+        });
+      }
+      return res.status(429).json({
+        success: false,
+        error: "Too Many Requests",
+        message: "تعداد درخواست‌های هم‌زمان این اپ از سقف ایمنی سرور عبور کرد."
+      });
+    }
+  }
+
   const hitLog: LogEntry = {
     id: `api-hit-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
     timestamp: new Date().toISOString(),
@@ -2677,8 +2797,8 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
       return res.status(400).json({ success: false, error: "ساختار params باید یک آبجکت key-value باشد." });
     }
     const entries = Object.entries(params);
-    if (entries.length > 50) {
-      return res.status(400).json({ success: false, error: "تعداد پارامترهای کوئری بیش از حد مجاز (50) است." });
+    if (entries.length > 200) {
+      return res.status(400).json({ success: false, error: "تعداد پارامترهای کوئری بیش از حد مجاز (200) است." });
     }
     for (const [k, rawVal] of entries) {
       if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(k)) {
@@ -2746,7 +2866,16 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
 
       const result = await sqlReq.query(finalQuery);
       const responseTime = Date.now() - start;
-      const rows = Array.isArray(result.recordset) ? result.recordset : [];
+      let rows: any[] = Array.isArray(result.recordset) ? result.recordset : [];
+      if (rows.length === 0 && Array.isArray(result.recordsets)) {
+        for (let i = result.recordsets.length - 1; i >= 0; i--) {
+          const rs = result.recordsets[i];
+          if (Array.isArray(rs) && rs.length > 0) {
+            rows = rs;
+            break;
+          }
+        }
+      }
       const rowsAffected = Array.isArray(result.rowsAffected) && result.rowsAffected.length > 0
         ? result.rowsAffected.reduce((sum, n) => sum + (Number(n) || 0), 0)
         : rows.length;
