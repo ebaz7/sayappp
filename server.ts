@@ -235,6 +235,8 @@ function loadStorage() {
       lockedAt: k.lockedAt ?? null,
       requireSignature: Boolean(k.requireSignature),
       appSecret: k.appSecret || `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+      allowedTables: Array.isArray(k.allowedTables) ? k.allowedTables : [],
+      writeCount: typeof k.writeCount === "number" ? k.writeCount : 0,
       blockedAttempts: k.blockedAttempts || 0
     }));
     return parsed;
@@ -602,6 +604,136 @@ function validateReadOnlySql(rawSql: unknown): { ok: boolean; error?: string } {
     return { ok: false, error: "فراخوانی روال‌های سیستمی SQL Server مسدود شد." };
   }
   return { ok: true };
+}
+
+function normalizeAllowedTables(input: unknown): string[] {
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === "string"
+      ? input.split(/[,\n\r]+/)
+      : [];
+  const cleaned: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    const t = item.trim().replace(/^\[|\]$/g, "");
+    if (t && /^[a-zA-Z0-9_]{1,128}$/.test(t) && !cleaned.some(x => x.toLowerCase() === t.toLowerCase())) {
+      cleaned.push(t);
+    }
+  }
+  return cleaned;
+}
+
+function validateControlledWriteSql(
+  rawSql: unknown,
+  allowedTables?: string[]
+): { ok: boolean; mode?: "read" | "write"; targetTable?: string; error?: string } {
+  if (typeof rawSql !== "string") {
+    return { ok: false, error: "ساختار کوئری معتبر نیست." };
+  }
+  const trimmed = rawSql.trim();
+  if (!trimmed) {
+    return { ok: false, error: "متن کوئری خالی است." };
+  }
+  if (trimmed.length > 4000) {
+    return { ok: false, error: "طول کوئری بیش از حد مجاز است." };
+  }
+  if (trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
+    return { ok: false, error: "استفاده از کامنت‌های SQL (-- یا /* */) مجاز نیست." };
+  }
+  const withoutStrings = trimmed.replace(/'(?:''|[^'])*'/g, "''");
+  const bodyNoTrailingSemi = withoutStrings.replace(/;\s*$/, "");
+  if (bodyNoTrailingSemi.includes(";")) {
+    return { ok: false, error: "اجرای چند دستور هم‌زمان (Stacked Queries با ;) مجاز نیست." };
+  }
+
+  // Read queries still pass through strict read-only validator
+  if (/^(select|with)\b/i.test(bodyNoTrailingSemi)) {
+    const ro = validateReadOnlySql(rawSql);
+    return ro.ok ? { ok: true, mode: "read" } : { ok: false, error: ro.error };
+  }
+
+  // Only controlled INSERT or UPDATE writes are allowed; DELETE/DDL/EXEC remain strictly blocked
+  if (!/^(insert|update)\b/i.test(bodyNoTrailingSemi)) {
+    return {
+      ok: false,
+      error: "در حالت دسترسی خواندن و نوشتن ایمن فقط دستورات SELECT، INSERT و UPDATE (با شرط WHERE) مجاز هستند."
+    };
+  }
+
+  const forbiddenWriteTokens = [
+    "drop", "delete", "truncate", "alter", "create", "exec", "execute",
+    "merge", "bulk", "openrowset", "opendatasource", "openquery", "openxml",
+    "backup", "restore", "shutdown", "kill", "grant", "revoke", "deny",
+    "waitfor", "dbcc", "reconfigure"
+  ];
+  for (const kw of forbiddenWriteTokens) {
+    if (new RegExp(`\\b${kw}\\b`, "i").test(bodyNoTrailingSemi)) {
+      return {
+        ok: false,
+        error: `دستور یا کلیدواژه پرخطر (${kw.toUpperCase()}) در گیت‌وی امن مسدود است.`
+      };
+    }
+  }
+  if (/\b(xp_|sp_)\w*/i.test(bodyNoTrailingSemi)) {
+    return { ok: false, error: "فراخوانی روال‌های سیستمی SQL Server مجاز نیست." };
+  }
+  if (/\b(sys|information_schema|msdb|master|model|tempdb)\s*\./i.test(bodyNoTrailingSemi)) {
+    return { ok: false, error: "نوشتن یا تغییر جداول سیستمی SQL Server مجاز نیست." };
+  }
+
+  let targetTable = "";
+  let schemaName = "";
+
+  if (/^insert\b/i.test(bodyNoTrailingSemi)) {
+    const m = bodyNoTrailingSemi.match(
+      /^insert\s+into\s+(?:\[?([a-zA-Z0-9_]+)\]?\s*\.\s*)?\[?([a-zA-Z0-9_]+)\]?\s*(?:\(|\bvalues\b|\boutput\b)/i
+    );
+    if (!m) {
+      return { ok: false, error: "ساختار دستور INSERT معتبر نیست (فرمت مجاز: INSERT INTO TableName (...) VALUES (...))." };
+    }
+    schemaName = (m[1] || "").toLowerCase();
+    targetTable = m[2];
+    // Prevent secondary SELECT ... INTO constructs
+    const afterInsertInto = bodyNoTrailingSemi.slice(m[0].length);
+    if (/\binto\b/i.test(afterInsertInto)) {
+      return { ok: false, error: "استفاده از ساختار INTO در ادامه دستور مجاز نیست." };
+    }
+  } else {
+    const m = bodyNoTrailingSemi.match(
+      /^update\s+(?:\[?([a-zA-Z0-9_]+)\]?\s*\.\s*)?\[?([a-zA-Z0-9_]+)\]?\s+set\b/i
+    );
+    if (!m) {
+      return { ok: false, error: "ساختار دستور UPDATE معتبر نیست (فرمت مجاز: UPDATE TableName SET ... WHERE ...)." };
+    }
+    schemaName = (m[1] || "").toLowerCase();
+    targetTable = m[2];
+    if (/\binto\b/i.test(bodyNoTrailingSemi)) {
+      return { ok: false, error: "استفاده از INTO داخل UPDATE مجاز نیست." };
+    }
+    if (!/\bwhere\b/i.test(bodyNoTrailingSemi)) {
+      return { ok: false, error: "برای امنیت داده‌ها، دستور UPDATE بدون شرط WHERE مسدود است." };
+    }
+    if (/\bwhere\s+(?:1\s*=\s*1\b|0\s*=\s*0\b|true\b|''\s*=\s*''(?=\s|$))/i.test(bodyNoTrailingSemi)) {
+      return { ok: false, error: "شرط WHERE همیشه‌صحیح (مثل 1=1) در UPDATE مجاز نیست." };
+    }
+  }
+
+  if (schemaName && schemaName !== "dbo") {
+    return { ok: false, error: `نوشتن فقط روی اسکیما dbo مجاز است (اسکیما «${schemaName}» مسدود شد).` };
+  }
+
+  const normalizedAllowlist = normalizeAllowedTables(allowedTables);
+  if (normalizedAllowlist.length > 0) {
+    const isAllowed = normalizedAllowlist.some(t => t.toLowerCase() === targetTable.toLowerCase());
+    if (!isAllowed) {
+      return {
+        ok: false,
+        error: `نوشتن روی جدول «${targetTable}» برای این کلید مجاز نیست. جداول مجاز: ${normalizedAllowlist.join(", ")}`
+      };
+    }
+  }
+
+  return { ok: true, mode: "write", targetTable };
 }
 
 function hashPassword(password: string, salt?: string) {
@@ -1209,7 +1341,7 @@ app.get("/api/gateway/keys", (req, res) => {
 });
 
 app.post("/api/gateway/keys", (req, res) => {
-  const { name, scope, expectedAppId, lockMode, boundIp, requireSignature } = req.body;
+  const { name, scope, expectedAppId, lockMode, boundIp, requireSignature, allowedTables } = req.body;
   if (!name || typeof name !== "string" || !name.trim()) {
     return res.status(400).json({ error: "نام کلید الزامی است" });
   }
@@ -1218,13 +1350,24 @@ app.post("/api/gateway/keys", (req, res) => {
     return res.status(400).json({ error: "شناسه اختصاصی اپلیکیشن (App ID) الزامی است تا کلید منحصربه‌فرد یک اپ باشد." });
   }
 
+  const allowedScopes = ["all", "readonly", "reports_only", "read_write"] as const;
+  const chosenScope: ApiKey["scope"] = allowedScopes.includes(scope) ? scope : "reports_only";
+
   const allowedModes: KeyLockMode[] = ["tofu_ip_app", "app_only", "strict_prebound"];
   const chosenMode: KeyLockMode = allowedModes.includes(lockMode) ? lockMode : "tofu_ip_app";
   const cleanBoundIp = typeof boundIp === "string" && boundIp.trim() ? boundIp.trim() : null;
 
+  if (chosenScope === "read_write" && chosenMode === "app_only") {
+    return res.status(400).json({
+      error: "برای کلیدهای دارای دسترسی نوشتن (read_write)، قفل IP + App (TOFU یا قفل دستی IP) الزامی است."
+    });
+  }
+
   if (chosenMode === "strict_prebound" && !cleanBoundIp) {
     return res.status(400).json({ error: "در حالت قفل دستی پیش‌فرض، وارد کردن IP مجاز الزامی است." });
   }
+
+  const cleanAllowedTables = chosenScope === "read_write" ? normalizeAllowedTables(allowedTables) : [];
 
   const newKey: ApiKey = {
     id: "key-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex"),
@@ -1232,8 +1375,9 @@ app.post("/api/gateway/keys", (req, res) => {
     key: `s_gate_live_${crypto.randomBytes(20).toString("hex")}`,
     status: "active",
     createdAt: new Date().toISOString(),
-    scope: scope === "all" || scope === "readonly" || scope === "reports_only" ? scope : "reports_only",
+    scope: chosenScope,
     requestCount: 0,
+    writeCount: 0,
     expectedAppId: cleanAppId,
     lockMode: chosenMode,
     boundIp: chosenMode === "strict_prebound" ? cleanBoundIp : null,
@@ -1241,6 +1385,7 @@ app.post("/api/gateway/keys", (req, res) => {
     lockedAt: chosenMode === "strict_prebound" ? new Date().toISOString() : null,
     requireSignature: Boolean(requireSignature),
     appSecret: `s_sec_${crypto.randomBytes(24).toString("hex")}`,
+    allowedTables: cleanAllowedTables,
     blockedAttempts: 0
   };
 
@@ -2496,9 +2641,10 @@ app.all(["/api/external/v1*", "/api/v1*"], async (req, res, next) => {
 // Dynamic / Approved Query Execution Endpoint
 app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
   const apiKeyInfo = (req as any).apiKeyInfo as ApiKey;
-  const { query, queryId } = req.body || {};
+  const { query, queryId, params } = req.body || {};
 
   let targetQueryText = "";
+  let isFromQueryId = false;
   if (queryId && typeof queryId === "string") {
     const approved = storage.queries.find((q: SayanReportQuery) => q.id === queryId.trim());
     if (!approved) {
@@ -2509,6 +2655,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
       });
     }
     targetQueryText = approved.queryText;
+    isFromQueryId = true;
   } else {
     if (apiKeyInfo.scope === "reports_only" || apiKeyInfo.scope === "readonly") {
       return res.status(403).json({
@@ -2523,8 +2670,46 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
     targetQueryText = query;
   }
 
-  const sqlValidation = validateReadOnlySql(targetQueryText);
-  if (!sqlValidation.ok) {
+  // Validate optional SQL parameters
+  const validatedParams: Record<string, string | number | boolean | null> = {};
+  if (params !== undefined) {
+    if (!params || typeof params !== "object" || Array.isArray(params)) {
+      return res.status(400).json({ success: false, error: "ساختار params باید یک آبجکت key-value باشد." });
+    }
+    const entries = Object.entries(params);
+    if (entries.length > 50) {
+      return res.status(400).json({ success: false, error: "تعداد پارامترهای کوئری بیش از حد مجاز (50) است." });
+    }
+    for (const [k, rawVal] of entries) {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(k)) {
+        return res.status(400).json({ success: false, error: `نام پارامتر SQL نامعتبر است: ${k}` });
+      }
+      if (rawVal === null) {
+        validatedParams[k] = null;
+      } else if (typeof rawVal === "string") {
+        validatedParams[k] = rawVal;
+      } else if (typeof rawVal === "boolean") {
+        validatedParams[k] = rawVal;
+      } else if (typeof rawVal === "number") {
+        if (!Number.isFinite(rawVal)) {
+          return res.status(400).json({ success: false, error: `مقدار عددی پارامتر «${k}» معتبر نیست.` });
+        }
+        validatedParams[k] = rawVal;
+      } else {
+        return res.status(400).json({ success: false, error: `نوع مقدار پارامتر «${k}» مجاز نیست.` });
+      }
+    }
+  }
+
+  const validation =
+    !isFromQueryId && apiKeyInfo.scope === "read_write"
+      ? validateControlledWriteSql(targetQueryText, apiKeyInfo.allowedTables)
+      : (() => {
+          const ro = validateReadOnlySql(targetQueryText);
+          return { ok: ro.ok, mode: "read" as const, error: ro.error };
+        })();
+
+  if (!validation.ok) {
     recordSecurityAlert({
       type: "sql_blocked",
       severity: "critical",
@@ -2533,46 +2718,69 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
       keyId: apiKeyInfo.id,
       keyName: apiKeyInfo.name,
       endpoint: req.path,
-      message: `تلاش اجرای دستور SQL غیرمجاز با کلید ${apiKeyInfo.name} مسدود شد: ${sqlValidation.error}`
+      message: `تلاش اجرای دستور SQL غیرمجاز با کلید ${apiKeyInfo.name} مسدود شد: ${validation.error}`
     });
     return res.status(400).json({
       success: false,
       error: "Security Violation",
-      message: sqlValidation.error
+      message: validation.error
     });
   }
 
+  const isWriteOperation = validation.mode === "write";
   const start = Date.now();
   const pool = await getDbPool();
 
   if (pool && isDbConnected) {
     try {
-      const correction = await autoCorrectSayanQuery(targetQueryText);
-      const finalQuery = correction.query;
-      const result = await pool.request().query(finalQuery);
+      let finalQuery = targetQueryText;
+      if (!isWriteOperation) {
+        const correction = await autoCorrectSayanQuery(targetQueryText);
+        finalQuery = correction.query;
+      }
+
+      const sqlReq = pool.request();
+      for (const [k, v] of Object.entries(validatedParams)) {
+        sqlReq.input(k, v);
+      }
+
+      const result = await sqlReq.query(finalQuery);
       const responseTime = Date.now() - start;
+      const rows = Array.isArray(result.recordset) ? result.recordset : [];
+      const rowsAffected = Array.isArray(result.rowsAffected) && result.rowsAffected.length > 0
+        ? result.rowsAffected.reduce((sum, n) => sum + (Number(n) || 0), 0)
+        : rows.length;
+
+      if (isWriteOperation) {
+        apiKeyInfo.writeCount = (apiKeyInfo.writeCount || 0) + 1;
+      }
 
       const newLog: LogEntry = {
         id: "log-" + Math.random().toString(36).substring(2, 9),
         timestamp: new Date().toISOString(),
         url: req.path,
         method: req.method,
-        ip: req.ip || "127.0.0.1",
+        ip: normalizeClientIp(req),
         status: 200,
         responseTime,
-        source: "sql-direct",
+        source: isWriteOperation ? "sql-write" : "sql-direct",
+        message: isWriteOperation
+          ? `نوشتن ایمن روی جدول ${validation.targetTable || ""} (${rowsAffected} ردیف)`
+          : undefined,
         apiKeyName: apiKeyInfo.name
       };
       storage.logs.unshift(newLog);
-      saveStorage(storage);
+      saveStorage(storage, isWriteOperation);
 
       res.json({
         success: true,
-        source: "sql-direct",
+        mode: isWriteOperation ? "write" : "read",
+        source: isWriteOperation ? "sql-write" : "sql-direct",
         responseTime,
-        recordCount: result.recordset.length,
-        correctedQuery: finalQuery !== targetQueryText ? finalQuery : undefined,
-        data: result.recordset
+        recordCount: rows.length,
+        rowsAffected,
+        correctedQuery: !isWriteOperation && finalQuery !== targetQueryText ? finalQuery : undefined,
+        data: rows
       });
     } catch (err: any) {
       const responseTime = Date.now() - start;
@@ -2585,7 +2793,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
         status: 500,
         responseTime,
         error: err.message,
-        source: "sql-direct",
+        source: isWriteOperation ? "sql-write" : "sql-direct",
         apiKeyName: apiKeyInfo.name
       };
       storage.logs.unshift(newLog);
@@ -2599,15 +2807,43 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
     }
   } else {
     // Simulator
-    const results = executeSimulatedQuery(targetQueryText);
     const responseTime = Math.round(15 + Math.random() * 30);
+    if (isWriteOperation) {
+      const newLog: LogEntry = {
+        id: "log-" + Math.random().toString(36).substring(2, 9),
+        timestamp: new Date().toISOString(),
+        url: req.path,
+        method: req.method,
+        ip: normalizeClientIp(req),
+        status: 200,
+        responseTime,
+        source: "simulation",
+        message: `شبیه‌سازی نوشتن روی جدول ${validation.targetTable || ""}`,
+        apiKeyName: apiKeyInfo.name
+      };
+      storage.logs.unshift(newLog);
+      saveStorage(storage);
 
+      return res.json({
+        success: true,
+        mode: "write",
+        source: "simulation",
+        responseTime,
+        recordCount: 0,
+        rowsAffected: 1,
+        data: [],
+        simulated: true,
+        info: "پایگاه داده سایان متصل نیست. دستور نوشتن تایید امنیتی شد و به‌صورت شبیه‌سازی پاسخ داد."
+      });
+    }
+
+    const results = executeSimulatedQuery(targetQueryText);
     const newLog: LogEntry = {
       id: "log-" + Math.random().toString(36).substring(2, 9),
       timestamp: new Date().toISOString(),
       url: req.path,
       method: req.method,
-      ip: req.ip || "127.0.0.1",
+      ip: normalizeClientIp(req),
       status: 200,
       responseTime,
       source: "simulation",
@@ -2618,6 +2854,7 @@ app.post(["/api/external/v1/query", "/api/v1/query"], async (req, res) => {
 
     res.json({
       success: true,
+      mode: "read",
       source: "simulation",
       responseTime,
       recordCount: results.length,

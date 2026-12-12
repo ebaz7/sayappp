@@ -22,8 +22,9 @@ export interface ApiKey {
   key: string;
   status: 'active' | 'revoked';
   createdAt: string;
-  scope: 'all' | 'readonly' | 'reports_only';
+  scope: 'all' | 'readonly' | 'reports_only' | 'read_write';
   requestCount: number;
+  writeCount?: number;
   lastUsed?: string;
   expectedAppId?: string;
   lockMode?: KeyLockMode;
@@ -32,6 +33,7 @@ export interface ApiKey {
   lockedAt?: string | null;
   requireSignature?: boolean;
   appSecret?: string;
+  allowedTables?: string[];
   blockedAttempts?: number;
 }
 

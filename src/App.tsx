@@ -127,7 +127,8 @@ export default function App() {
   // UI actions state
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyAppId, setNewKeyAppId] = useState("");
-  const [newKeyScope, setNewKeyScope] = useState<"all" | "readonly" | "reports_only">("reports_only");
+  const [newKeyScope, setNewKeyScope] = useState<"all" | "readonly" | "reports_only" | "read_write">("reports_only");
+  const [newKeyAllowedTables, setNewKeyAllowedTables] = useState("");
   const [newKeyLockMode, setNewKeyLockMode] = useState<KeyLockMode>("tofu_ip_app");
   const [newKeyBoundIp, setNewKeyBoundIp] = useState("");
   const [newKeyRequireSig, setNewKeyRequireSig] = useState(false);
@@ -674,7 +675,8 @@ export default function App() {
           expectedAppId: newKeyAppId.trim(),
           lockMode: newKeyLockMode,
           boundIp: newKeyLockMode === "strict_prebound" ? newKeyBoundIp.trim() : undefined,
-          requireSignature: newKeyRequireSig
+          requireSignature: newKeyRequireSig,
+          allowedTables: newKeyScope === "read_write" ? newKeyAllowedTables.trim() : undefined
         })
       });
       const data = await res.json();
@@ -682,6 +684,7 @@ export default function App() {
         setNewKeyName("");
         setNewKeyAppId("");
         setNewKeyBoundIp("");
+        setNewKeyAllowedTables("");
         setNewKeyRequireSig(false);
         setActionNotify({ type: "success", message: `کلید اختصاصی برای اپ «${data.expectedAppId}» صادر شد.` });
         setTimeout(() => setActionNotify(null), 4000);
@@ -2995,7 +2998,9 @@ Working Directory: C:\\sayan-gateway-management-panel
                           className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] outline-none focus:border-blue-500 transition-colors"
                         >
                           <option value="tofu_ip_app">قفل خودکار روی اولین IP و شناسه اپ (پیشنهادی TOFU)</option>
-                          <option value="app_only">قفل روی شناسه اپ (بدون محدودیت IP برای سرورهای ابری)</option>
+                          <option value="app_only" disabled={newKeyScope === "read_write"}>
+                            قفل روی شناسه اپ (بدون محدودیت IP - غیرفعال برای حالت نوشتن)
+                          </option>
                           <option value="strict_prebound">قفل دستی از ابتدا روی IP مشخص</option>
                         </select>
                       </div>
@@ -3019,14 +3024,41 @@ Working Directory: C:\\sayan-gateway-management-panel
                         <label className="text-[11px] text-[#a1a1aa] font-medium">سطح امنیتی دسترسی (Scope):</label>
                         <select
                           value={newKeyScope}
-                          onChange={(e: any) => setNewKeyScope(e.target.value)}
+                          onChange={(e: any) => {
+                            const nextScope = e.target.value;
+                            setNewKeyScope(nextScope);
+                            if (nextScope === "read_write") {
+                              if (newKeyLockMode === "app_only") setNewKeyLockMode("tofu_ip_app");
+                              setNewKeyRequireSig(true);
+                            }
+                          }}
                           className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] outline-none focus:border-blue-500 transition-colors"
                         >
                           <option value="reports_only">محدود به گزارش‌های تاییدشده (queryId - ایمن‌ترین)</option>
                           <option value="readonly">فقط خواندنی عمومی (مشتریان، فاکتورها، کالاها، queryId)</option>
                           <option value="all">خواندنی کامل + کوئری SELECT با فیلتر امنیتی</option>
+                          <option value="read_write">خواندن و نوشتن ایمن (SELECT + INSERT/UPDATE کنترل‌شده)</option>
                         </select>
                       </div>
+
+                      {newKeyScope === "read_write" && (
+                        <div className="space-y-1.5 p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/25">
+                          <label className="text-[11px] text-amber-300 font-medium block">
+                            جداول مجاز برای نوشتن (اختیاری - با کاما جدا کنید):
+                          </label>
+                          <input
+                            type="text"
+                            value={newKeyAllowedTables}
+                            onChange={(e) => setNewKeyAllowedTables(e.target.value)}
+                            className="w-full bg-[#09090b] border border-[#27272a] rounded p-2 text-xs text-[#e4e4e7] font-mono outline-none focus:border-amber-500 text-left"
+                            dir="ltr"
+                            placeholder="tblCustomer, tblFactor"
+                          />
+                          <p className="text-[10px] text-[#a1a1aa] leading-relaxed">
+                            حفاظت کامل فعال است: دستورات <span className="font-mono text-rose-300">DELETE / DROP / TRUNCATE / EXEC</span>، اجرای چند دستور باهم و <span className="font-mono text-amber-300">UPDATE</span> بدون شرط <span className="font-mono">WHERE</span> مسدود می‌شوند. با پر کردن کادر بالا، نوشتن فقط روی همین جداول مجاز خواهد بود.
+                          </p>
+                        </div>
+                      )}
 
                       <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#a1a1aa] pt-1">
                         <input
@@ -3074,9 +3106,16 @@ Working Directory: C:\\sayan-gateway-management-panel
                                     <span className={`text-[10px] font-semibold ${k.status === 'active' ? 'text-emerald-400' : 'text-rose-400'}`}>
                                       {k.status === 'active' ? '● فعال' : '● غیرفعال'}
                                     </span>
-                                    <span className="text-[10px] font-mono text-[#a1a1aa]">Scope: {k.scope}</span>
+                                    <span className={`text-[10px] font-mono ${k.scope === 'read_write' ? 'text-amber-300 font-semibold' : 'text-[#a1a1aa]'}`}>
+                                      Scope: {k.scope === 'read_write' ? 'read_write (خواندن + نوشتن ایمن)' : k.scope}
+                                    </span>
                                     {k.expectedAppId && (
                                       <span className="text-[10px] font-mono text-blue-400" dir="ltr">App: {k.expectedAppId}</span>
+                                    )}
+                                    {k.scope === 'read_write' && k.allowedTables && k.allowedTables.length > 0 && (
+                                      <span className="text-[10px] font-mono text-amber-400" dir="ltr">
+                                        Tables: {k.allowedTables.join(", ")}
+                                      </span>
                                     )}
                                   </div>
 
@@ -3170,6 +3209,9 @@ Working Directory: C:\\sayan-gateway-management-panel
                                   </div>
                                   <div className="flex items-center gap-3 font-mono tabular-nums">
                                     <span>موفق: <strong className="text-[#a1a1aa]">{k.requestCount}</strong></span>
+                                    {(k.writeCount || 0) > 0 && (
+                                      <span className="text-amber-300">نوشتن: <strong>{k.writeCount}</strong></span>
+                                    )}
                                     {(k.blockedAttempts || 0) > 0 && (
                                       <span className="text-rose-400">مسدودشده: <strong>{k.blockedAttempts}</strong></span>
                                     )}
