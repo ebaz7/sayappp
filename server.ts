@@ -18,10 +18,15 @@ import {
 } from "./src/types.ts";
 
 const app = express();
-// Support port from CLI argument (--port 5000 or -p 5000) or process.env.PORT or fallback to 3000
+// Support port from CLI argument (--port 5000, --port=5000, or -p 5000) or process.env.PORT or fallback to 3000
 const cliArgs = process.argv.slice(2);
+const portEqArg = cliArgs.find(arg => arg.startsWith("--port="));
 const portFlagIdx = cliArgs.findIndex(arg => arg === "--port" || arg === "-p");
-const cliPort = portFlagIdx !== -1 && cliArgs[portFlagIdx + 1] ? Number(cliArgs[portFlagIdx + 1]) : null;
+const cliPort = portEqArg
+  ? Number(portEqArg.slice("--port=".length))
+  : portFlagIdx !== -1 && cliArgs[portFlagIdx + 1]
+    ? Number(cliArgs[portFlagIdx + 1])
+    : null;
 const PORT = Number(cliPort || process.env.PORT || 3000);
 
 // Resolve project root reliably in both ESM (tsx server.ts) and CJS (dist/server.cjs)
@@ -915,8 +920,8 @@ app.get(["/api/manager/download-bat", "/manager-bot.bat"], (req, res) => {
 });
 
 app.post("/api/manager/cli", (req, res) => {
-  const { action, repoUrl } = req.body;
-  const allowedActions = ["backup", "restore", "install", "update", "uninstall", "restart", "autostart"];
+  const { action, repoUrl, port } = req.body;
+  const allowedActions = ["backup", "restore", "install", "update", "uninstall", "restart", "autostart", "set-port"];
   const safeAction = allowedActions.includes(action) ? action : "backup";
   const scriptPath = path.join(APP_ROOT, "scripts", "manager_cli.cjs");
 
@@ -924,12 +929,19 @@ app.post("/api/manager/cli", (req, res) => {
     return res.status(404).json({ success: false, error: "scripts/manager_cli.cjs not found" });
   }
 
-  const args = [scriptPath, safeAction];
+  const args = [scriptPath, safeAction, "--no-prompt"];
   if (safeAction === "update" && typeof repoUrl === "string" && repoUrl.trim()) {
     if (!isValidGitUrl(repoUrl)) {
       return res.status(400).json({ success: false, error: "آدرس مخزن گیت نامعتبر است." });
     }
     args.push(repoUrl.trim());
+  }
+  if (port !== undefined && port !== null && String(port).trim() !== "") {
+    const parsedPort = Number(String(port).trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      return res.status(400).json({ success: false, error: "شماره پورت معتبر نیست (باید بین 1 تا 65535 باشد)." });
+    }
+    args.push(`--port=${parsedPort}`);
   }
 
   execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 180000 }, (err, stdout, stderr) => {
@@ -1025,6 +1037,7 @@ app.get("/api/gateway/github/status", (req, res) => {
       success: true,
       repoUrl: repoUrl || "https://github.com/ebaz7/amfer.git",
       lastCommit,
+      currentPort: PORT,
       hasGit: !err
     });
   });
@@ -1035,11 +1048,23 @@ app.post("/api/gateway/github/update", (req, res) => {
   if (repoUrl && !isValidGitUrl(repoUrl)) {
     return res.status(400).json({ success: false, error: "آدرس مخزن گیت نامعتبر است." });
   }
+
+  const rawPort = req.body?.port;
+  let customPort: number | null = null;
+  if (rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== "") {
+    const parsedPort = Number(String(rawPort).trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      return res.status(400).json({ success: false, error: "شماره پورت واردشده معتبر نیست (باید بین 1 تا 65535 باشد)." });
+    }
+    customPort = parsedPort;
+  }
+
   console.log(`[GitHub Update] Initiating safe git update via manager_cli...`);
 
   const scriptPath = path.join(APP_ROOT, "scripts", "manager_cli.cjs");
-  const args = [scriptPath, "update", "--no-restart"];
+  const args = [scriptPath, "update", "--no-restart", "--no-prompt"];
   if (repoUrl) args.push(repoUrl);
+  if (customPort) args.push(`--port=${customPort}`);
 
   execFile(process.execPath, args, { cwd: APP_ROOT, env: getPm2Env(), timeout: 180000 }, (error, stdout, stderr) => {
     if (error) {
@@ -1053,13 +1078,17 @@ app.post("/api/gateway/github/update", (req, res) => {
 
     res.json({
       success: true,
+      port: customPort || PORT,
       output: stdout,
-      message: "پروژه با موفقیت از گیت‌هاب بروزرسانی و کامپایل شد. سرور در حال ریستارت است..."
+      message: customPort
+        ? `پروژه با موفقیت از گیت‌هاب بروزرسانی شد و روی پورت ${customPort} تنظیم گردید. سرور در حال ریستارت است...`
+        : "پروژه با موفقیت از گیت‌هاب بروزرسانی و کامپایل شد. سرور در حال ریستارت است..."
     });
 
     setTimeout(() => {
       const pm2Cmd = getPm2Bin();
-      exec(`${pm2Cmd} restart sayan-api || ${pm2Cmd} start ecosystem.config.cjs --update-env`, { cwd: APP_ROOT, env: getPm2Env() }, () => {
+      const ecoPath = path.join(APP_ROOT, "ecosystem.config.cjs");
+      exec(`${pm2Cmd} startOrReload "${ecoPath}" --update-env || ${pm2Cmd} restart sayan-api`, { cwd: APP_ROOT, env: getPm2Env() }, () => {
         process.exit(0);
       });
     }, 1000);

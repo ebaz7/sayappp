@@ -64,10 +64,12 @@ export default function App() {
 
   // GitHub Management State
   const [githubRepoUrl, setGithubRepoUrl] = useState("https://github.com/ebaz7/amfer.git");
+  const [githubPort, setGithubPort] = useState<string>("");
   const [githubStatus, setGithubStatus] = useState<{
     success: boolean;
     repoUrl: string;
     lastCommit: string;
+    currentPort?: number;
     hasGit: boolean;
   } | null>(null);
   const [githubLoading, setGithubLoading] = useState(false);
@@ -451,6 +453,14 @@ export default function App() {
   };
 
   const handleGithubUpdate = async () => {
+    const trimmedPort = githubPort.trim();
+    if (trimmedPort) {
+      const pNum = Number(trimmedPort);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+        setGithubLog("[خطا] پورت واردشده معتبر نیست. لطفاً عددی بین 1 تا 65535 وارد کنید.");
+        return;
+      }
+    }
     if (!confirm("آیا مایل به دریافت آخرین تغییرات سورس‌کد از گیت‌هاب و بیلد مجدد پروژه هستید؟")) return;
     setGithubLoading(true);
     setGithubLog("در حال برقراری ارتباط با گیت‌هاب و دریافت آخرین تغییرات کدهای نرم‌افزار...");
@@ -458,7 +468,10 @@ export default function App() {
       const res = await authFetch("/api/gateway/github/update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repoUrl: githubRepoUrl })
+        body: JSON.stringify({
+          repoUrl: githubRepoUrl,
+          port: trimmedPort ? Number(trimmedPort) : undefined
+        })
       });
       const data = await res.json();
       if (data.success) {
@@ -1358,14 +1371,30 @@ export default function App() {
                     </div>
 
                     <div className="space-y-3 pt-2">
-                      <label className="block text-xs font-semibold text-white">آدرس مخزن گیت‌هاب جهت نصب یا آپدیت (GitHub Repository URL):</label>
-                      <input
-                        type="text"
-                        value={githubRepoUrl}
-                        onChange={(e) => setGithubRepoUrl(e.target.value)}
-                        placeholder="https://github.com/ebaz7/amfer.git"
-                        className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
-                      />
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                        <div className="md:col-span-3 space-y-1.5">
+                          <label className="block text-xs font-semibold text-white">آدرس مخزن گیت‌هاب جهت نصب یا آپدیت (GitHub Repository URL):</label>
+                          <input
+                            type="text"
+                            value={githubRepoUrl}
+                            onChange={(e) => setGithubRepoUrl(e.target.value)}
+                            placeholder="https://github.com/ebaz7/amfer.git"
+                            className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="block text-xs font-semibold text-white">پورت دلخواه برنامه (اختیاری):</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={65535}
+                            value={githubPort}
+                            onChange={(e) => setGithubPort(e.target.value)}
+                            placeholder={`فعلی: ${githubStatus?.currentPort || 5000}`}
+                            className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
+                          />
+                        </div>
+                      </div>
 
                       <div className="flex flex-wrap gap-2.5 pt-2">
                         <button
@@ -1653,7 +1682,7 @@ export default function App() {
 ================================================================================
 Working Directory: C:\\sayan-gateway-management-panel
 
-  [1] Install and Initial Setup (Port 5000 + Build + PM2)
+  [1] Install, Build, Start & Auto-Start (Custom Port + PM2)
   [2] GitHub Update (Pull + Auto-Backup + Rebuild)
   [3] Uninstall Service (PM2 Stop/Delete + Auto-Backup)
   [4] Manual Backup (Settings and Data Files)
@@ -3862,15 +3891,29 @@ X-Signature: sha256_hmac(ts.METHOD.path.appId)`}
 
                   {/* GitHub Config Form */}
                   <div className="space-y-3 pt-2">
-                    <label className="block text-xs font-semibold text-white">آدرس مخزن گیت‌هاب (GitHub Repository URL):</label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={githubRepoUrl}
-                        onChange={(e) => setGithubRepoUrl(e.target.value)}
-                        placeholder="https://github.com/ebaz7/amfer.git"
-                        className="flex-1 bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
-                      />
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <div className="md:col-span-3 space-y-1.5">
+                        <label className="block text-xs font-semibold text-white">آدرس مخزن گیت‌هاب (GitHub Repository URL):</label>
+                        <input
+                          type="text"
+                          value={githubRepoUrl}
+                          onChange={(e) => setGithubRepoUrl(e.target.value)}
+                          placeholder="https://github.com/ebaz7/amfer.git"
+                          className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-white">پورت دلخواه برنامه (اختیاری):</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={githubPort}
+                          onChange={(e) => setGithubPort(e.target.value)}
+                          placeholder={`فعلی: ${githubStatus?.currentPort || 5000}`}
+                          className="w-full bg-[#09090b] border border-[#27272a] rounded px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-purple-500 dir-ltr text-left"
+                        />
+                      </div>
                     </div>
 
                     {/* Action Buttons */}

@@ -116,7 +116,125 @@ function verifyBuildArtifacts() {
   return true;
 }
 
-function startOrReloadPm2() {
+function normalizePort(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const num = Number(String(val).trim());
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return null;
+  return num;
+}
+
+function parsePortFromArgv() {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--port=')) {
+      const p = normalizePort(a.slice('--port='.length));
+      if (p) return p;
+    } else if ((a === '--port' || a === '-p') && args[i + 1]) {
+      const p = normalizePort(args[i + 1]);
+      if (p) return p;
+    }
+  }
+  return null;
+}
+
+function readPortFromEnvFile() {
+  const envPath = path.join(ROOT_DIR, '.env');
+  if (!fs.existsSync(envPath)) return null;
+  try {
+    const content = fs.readFileSync(envPath, 'utf8');
+    const match = content.match(/^\s*PORT\s*=\s*"?(\d{1,5})"?/m);
+    if (match) return normalizePort(match[1]);
+  } catch (e) {}
+  return null;
+}
+
+function readPortFromEcosystemFile() {
+  const ecoPath = path.join(ROOT_DIR, 'ecosystem.config.cjs');
+  if (!fs.existsSync(ecoPath)) return null;
+  try {
+    const content = fs.readFileSync(ecoPath, 'utf8');
+    const envMatch = content.match(/PORT\s*:\s*(\d{1,5})/);
+    if (envMatch) {
+      const p = normalizePort(envMatch[1]);
+      if (p) return p;
+    }
+    const argMatch = content.match(/--port\s+(\d{1,5})/);
+    if (argMatch) return normalizePort(argMatch[1]);
+  } catch (e) {}
+  return null;
+}
+
+function getSavedPort(fallback = 5000) {
+  return parsePortFromArgv() || readPortFromEnvFile() || readPortFromEcosystemFile() || fallback;
+}
+
+function savePortConfig(port) {
+  const validPort = normalizePort(port);
+  if (!validPort) {
+    throw new Error(`Invalid port number: ${port}`);
+  }
+
+  // 1) Persist PORT in .env cleanly while preserving existing env variables
+  const envPath = path.join(ROOT_DIR, '.env');
+  let envContent = '';
+  if (fs.existsSync(envPath)) {
+    envContent = fs.readFileSync(envPath, 'utf8');
+  }
+  const portLine = `PORT=${validPort}`;
+  if (/^\s*PORT\s*=.*$/m.test(envContent)) {
+    envContent = envContent.replace(/^\s*PORT\s*=.*$/m, portLine);
+  } else {
+    const suffix = envContent.length > 0 && !envContent.endsWith('\n') ? '\n' : '';
+    envContent = `${envContent}${suffix}${portLine}\n`;
+  }
+  fs.writeFileSync(envPath, envContent, 'utf8');
+
+  // 2) Update ecosystem.config.cjs with the selected port
+  const ecoPath = path.join(ROOT_DIR, 'ecosystem.config.cjs');
+  const ecoContent = `module.exports = {
+  apps: [
+    {
+      name: "sayan-api",
+      cwd: __dirname,
+      script: "dist/server.cjs",
+      args: "--port ${validPort}",
+      env: {
+        PORT: ${validPort},
+        NODE_ENV: "production"
+      },
+      watch: false,
+      autorestart: true,
+      windowsHide: true,
+      exec_mode: "fork",
+      instances: 1,
+      max_memory_restart: "500M"
+    }
+  ]
+};
+`;
+  fs.writeFileSync(ecoPath, ecoContent, 'utf8');
+
+  // 3) Sync localConfig.baseUrl if it points to localhost or is unset
+  const storagePath = path.join(ROOT_DIR, 'gateway_storage.json');
+  if (fs.existsSync(storagePath)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(storagePath, 'utf8'));
+      if (data && data.localConfig) {
+        const cur = String(data.localConfig.baseUrl || '');
+        if (!cur || /^https?:\/\/(localhost|127\.0\.0\.1):\d+\/api\/v1\/?$/.test(cur)) {
+          data.localConfig.baseUrl = `http://localhost:${validPort}/api/v1`;
+          fs.writeFileSync(storagePath, JSON.stringify(data, null, 2), 'utf8');
+        }
+      }
+    } catch (e) {}
+  }
+
+  return validPort;
+}
+
+function startOrReloadPm2(portOverride = null) {
+  const activePort = normalizePort(portOverride) || getSavedPort();
   const pm2 = getPm2Bin();
   const ecoFile = path.join(ROOT_DIR, 'ecosystem.config.cjs');
   const ecoExists = fs.existsSync(ecoFile);
@@ -125,11 +243,11 @@ function startOrReloadPm2() {
 
   const startCmd = ecoExists
     ? `${pm2} start "${ecoFile}" --update-env`
-    : `${pm2} start dist/server.cjs --name sayan-api --update-env -- --port 5000`;
+    : `${pm2} start dist/server.cjs --name sayan-api --update-env -- --port ${activePort}`;
 
   const started = runCmd(startCmd, {
     env: {
-      PORT: '5000',
+      PORT: String(activePort),
       NODE_ENV: 'production',
       PM2_HOME
     }
@@ -360,6 +478,37 @@ async function promptAndSaveAdminCredentials(forceAsk = false) {
   console.log(`[OK] Admin credentials saved securely (hashed) for user "${username.toLowerCase()}".`);
 }
 
+async function promptForPort(defaultPort = 5000) {
+  const cliPort = parsePortFromArgv();
+  if (cliPort) {
+    savePortConfig(cliPort);
+    console.log(`[OK] App port set to ${cliPort}.`);
+    return cliPort;
+  }
+
+  if (!process.stdin.isTTY || process.argv.includes('--no-prompt')) {
+    return savePortConfig(defaultPort);
+  }
+
+  console.log('\n--- App Server Port Configuration ---');
+  while (true) {
+    const raw = await promptLine(`App Port (1-65535, press Enter to use ${defaultPort}): `);
+    if (!raw) {
+      savePortConfig(defaultPort);
+      console.log(`[OK] Using port ${defaultPort}.`);
+      return defaultPort;
+    }
+    const parsed = normalizePort(raw);
+    if (!parsed) {
+      console.log('[WARN] Invalid port. Please enter a number between 1 and 65535.');
+      continue;
+    }
+    savePortConfig(parsed);
+    console.log(`[OK] App port configured to ${parsed}.`);
+    return parsed;
+  }
+}
+
 async function doInstall() {
   console.log('\n[INFO] Starting full installation & setup...');
   ensureDir(PM2_HOME);
@@ -380,13 +529,14 @@ async function doInstall() {
     return false;
   }
 
+  const chosenPort = await promptForPort(getSavedPort(5000));
   await promptAndSaveAdminCredentials(false);
 
-  console.log('\nStep 3: Registering and starting PM2 service on Port 5000 (production mode)...');
-  if (startOrReloadPm2()) {
+  console.log(`\nStep 3: Registering and starting PM2 service on Port ${chosenPort} (production mode)...`);
+  if (startOrReloadPm2(chosenPort)) {
     console.log('\nStep 4: Configuring Windows Auto-Start on reboot...');
-    doAutoStart();
-    console.log('\n[OK] Installation & Auto-Start complete! Service is running on http://localhost:5000');
+    doAutoStart(chosenPort);
+    console.log(`\n[OK] Installation & Auto-Start complete! Service is running on http://localhost:${chosenPort}`);
     return true;
   } else {
     console.error('\n[ERROR] PM2 failed to start sayan-api.');
@@ -397,9 +547,12 @@ async function doInstall() {
 
 const DEFAULT_REPO_URL = 'https://github.com/ebaz7/amfer.git';
 
-function doUpdate(repoUrl, noRestart = false) {
+async function doUpdate(repoUrl, noRestart = false) {
   console.log('\n[INFO] Updating Sayan Gateway from GitHub...');
   ensureDir(PM2_HOME);
+
+  const currentPort = getSavedPort(5000);
+  const chosenPort = await promptForPort(currentPort);
 
   // MANDATORY AUTOMATIC BACKUP BEFORE UPDATE
   const backupFolder = doBackup('auto_update_github');
@@ -470,6 +623,10 @@ function doUpdate(repoUrl, noRestart = false) {
     }
   }
 
+  // Re-apply configured custom port after git reset so ecosystem.config.cjs & .env stay synced
+  savePortConfig(chosenPort);
+  console.log(`[OK] Applied configured App Port: ${chosenPort}`);
+
   console.log('Verifying source files & dependencies...');
   if (!verifyEntryFiles()) {
     console.error('\n[FATAL] Source integrity check failed. Aborting update.');
@@ -493,16 +650,16 @@ function doUpdate(repoUrl, noRestart = false) {
   }
 
   if (!noRestart) {
-    console.log('Restarting PM2 process in production mode...');
-    if (!startOrReloadPm2()) {
+    console.log(`Restarting PM2 process on Port ${chosenPort} in production mode...`);
+    if (!startOrReloadPm2(chosenPort)) {
       console.error('\n[ERROR] Failed to restart PM2 service.');
       process.exitCode = 1;
       return false;
     }
-    doAutoStart();
+    doAutoStart(chosenPort);
   }
 
-  console.log('\n[OK] Update completed successfully!');
+  console.log(`\n[OK] Update completed successfully! Service configured on http://localhost:${chosenPort}`);
   return true;
 }
 
@@ -559,8 +716,9 @@ function doRestartPingFix() {
   return true;
 }
 
-function doAutoStart() {
-  console.log('\n[INFO] Setting up instant Windows Auto-Start after reboot...');
+function doAutoStart(portOverride = null) {
+  const activePort = normalizePort(portOverride) || getSavedPort(5000);
+  console.log(`\n[INFO] Setting up instant Windows Auto-Start after reboot (Port ${activePort})...`);
   ensureDir(PM2_HOME);
 
   if (process.platform === 'win32') {
@@ -569,13 +727,15 @@ function doAutoStart() {
 
     const autoStartBat = path.join(scriptsDir, 'sayan-autostart.bat');
     const hiddenVbs = path.join(scriptsDir, 'sayan-autostart-hidden.vbs');
+    const nodeDir = path.dirname(process.execPath);
 
-    // Fast boot script: no npm install, no build, checks port 5000, starts production server directly
+    // Fast boot script: no npm install, no build, checks configured port, starts production server directly
     const fastBatContent = `@echo off
 setlocal
 cd /d "${ROOT_DIR}"
+set "PATH=${nodeDir};%PATH%"
 set "PM2_HOME=${PM2_HOME}"
-set "PORT=5000"
+set "PORT=${activePort}"
 set "NODE_ENV=production"
 
 if not exist "dist\\server.cjs" (
@@ -583,8 +743,8 @@ if not exist "dist\\server.cjs" (
   exit /b 1
 )
 
-rem Skip duplicate launch if Port 5000 is already listening
-netstat -ano | findstr ":5000 " | findstr "LISTENING" >nul 2>&1
+rem Skip duplicate launch if Port ${activePort} is already listening
+netstat -ano | findstr ":${activePort} " | findstr "LISTENING" >nul 2>&1
 if %errorlevel% equ 0 (
   exit /b 0
 )
@@ -605,7 +765,7 @@ if defined PM2_CMD (
     call "%PM2_CMD%" save --force >nul 2>&1
   )
 ) else (
-  start /b "" node "dist\\server.cjs" --port 5000
+  start /b "" node "dist\\server.cjs" --port ${activePort}
 )
 endlocal
 `;
@@ -668,7 +828,16 @@ WshShell.Run """${autoStartBat}""", 0, False
   const action = process.argv[2];
   const args = process.argv.slice(3);
   const noRestart = args.includes('--no-restart');
-  const param = args.find(a => !a.startsWith('--'));
+  let param = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--port' || a === '-p') {
+      i++;
+      continue;
+    }
+    if (a.startsWith('--')) continue;
+    if (!param) param = a;
+  }
 
   switch (action) {
     case 'backup':
@@ -683,8 +852,18 @@ WshShell.Run """${autoStartBat}""", 0, False
     case 'set-admin':
       await promptAndSaveAdminCredentials(true);
       break;
+    case 'set-port': {
+      const explicit = normalizePort(param) || parsePortFromArgv();
+      const targetPort = explicit || (await promptForPort(getSavedPort(5000)));
+      if (explicit) savePortConfig(explicit);
+      if (!noRestart) {
+        startOrReloadPm2(targetPort);
+        doAutoStart(targetPort);
+      }
+      break;
+    }
     case 'update':
-      doUpdate(param, noRestart);
+      await doUpdate(param, noRestart);
       break;
     case 'uninstall':
       doUninstall();
@@ -697,14 +876,15 @@ WshShell.Run """${autoStartBat}""", 0, False
       break;
     default:
       console.log(`
-Usage: node scripts/manager_cli.cjs <command> [param]
+Usage: node scripts/manager_cli.cjs <command> [param] [--port=<1-65535>]
 
 Commands:
   backup      - Back up configuration & storage
   restore     - Restore from latest backup
-  install     - Install, configure admin login, build, start on port 5000 & enable Windows auto-start
+  install     - Install, choose custom port, configure admin login, build, start & enable Windows auto-start
   set-admin   - Set or reset admin username & password
-  update      - Auto-backup, pull from GitHub, rebuild & restart
+  set-port    - Change app TCP port, update PM2 & auto-start, and restart
+  update      - Auto-backup, pull from GitHub, preserve/set port, rebuild & restart
   uninstall   - Auto-backup and remove PM2 & auto-start services
   restart     - Flush DNS and restart PM2 service
   autostart   - Register instant auto-start on Windows reboot
